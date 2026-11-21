@@ -1021,6 +1021,18 @@ impl Model {
         kinds
     }
 
+    /// Name of the device holding offloaded weights, if GPU placement is active.
+    pub fn gpu_name(&self) -> Option<&str> {
+        #[cfg(feature = "cuda")]
+        {
+            self.gpu.as_ref().map(|stack| stack.gpu.name.as_str())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            None
+        }
+    }
+
     pub fn new_session(&self, context: usize, max_batch: usize) -> Result<Session<'_>, ModelError> {
         Session::new(self, context, max_batch)
     }
@@ -1267,6 +1279,18 @@ impl Profiler {
             let now = Instant::now();
             self.totals[phase] += now - self.last;
             self.last = now;
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    fn add_gpu_time(&mut self, phase: usize, elapsed: Duration) {
+        self.totals[phase] += elapsed;
+    }
+
+    #[cfg(feature = "cuda")]
+    fn restart_clock(&mut self) {
+        if self.enabled {
+            self.last = Instant::now();
         }
     }
 }

@@ -7,10 +7,10 @@
 //! the GPU) or the hidden state. Offloading a *suffix* keeps the GPU blocks
 //! adjacent to the head, so a token crosses the bus once each way.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
-use super::{Config, Layer, Model, ModelError, Rows, Session};
-use crate::cuda::{CudaError, DeviceBuffer, Gpu, GpuMatrix};
+use super::{Config, Layer, Model, ModelError, Profiler, Rows, Session};
+use crate::cuda::{CudaError, CudaEventHandle, DeviceBuffer, Gpu, GpuMatrix};
 
 impl From<CudaError> for ModelError {
     fn from(e: CudaError) -> Self {
@@ -103,6 +103,50 @@ pub struct Offload {
     pub gpu_layers: usize,
     pub head: bool,
     pub weight_bytes: u64,
+}
+
+/// CUDA event trace for one profiled forward pass. Each mark closes the
+/// preceding interval and assigns its device time to a profiler phase.
+struct GpuTrace {
+    events: Vec<CudaEventHandle>,
+    phases: Vec<usize>,
+}
+
+impl GpuTrace {
+    fn start(gpu: &Arc<Gpu>, enabled: bool) -> Result<Option<Self>, CudaError> {
+        if !enabled {
+            return Ok(None);
+        }
+        let start = gpu.event()?;
+        start.record()?;
+        Ok(Some(Self {
+            events: vec![start],
+            phases: Vec::new(),
+        }))
+    }
+
+    fn mark(&mut self, gpu: &Arc<Gpu>, phase: usize) -> Result<(), CudaError> {
+        let event = gpu.event()?;
+        event.record()?;
+        self.events.push(event);
+        self.phases.push(phase);
+        Ok(())
+    }
+
+    fn finish(self, profiler: &mut Profiler) -> Result<(), CudaError> {
+        if let Some(last) = self.events.last() {
+            last.synchronize()?;
+        }
+        for (pair, &phase) in self.events.windows(2).zip(&self.phases) {
+            let milliseconds = pair[1].elapsed_from(&pair[0])?;
+            profiler.add_gpu_time(
+                phase,
+                Duration::from_secs_f64(milliseconds as f64 / 1_000.0),
+            );
+        }
+        profiler.restart_clock();
+        Ok(())
+    }
 }
 
 impl Model {
@@ -346,10 +390,22 @@ impl Session<'_> {
             st.rope_host.extend([cos, sin]);
         }
         st.rope.write(&st.rope_host)?;
+        // CPU preparation and synchronous uploads are wall-clock work. CUDA
+        // events below measure the device timeline only.
+        self.profiler.lap(0);
+        let mut trace = GpuTrace::start(g, self.profiler.enabled)?;
+        macro_rules! gpu_mark {
+            ($phase:expr) => {
+                if let Some(trace) = &mut trace {
+                    trace.mark(g, $phase)?;
+                }
+            };
+        }
         let scale = 1.0 / (hd as f32).sqrt();
         let layer_cache = self.context * kvd * 2;
         for l in &stack.layers {
             g.rms_norm(st.x.ptr, l.attn_norm.ptr, st.xn.ptr, n, d, c.rms_eps)?;
+            gpu_mark!(0);
             match &l.mixer {
                 GpuMixer::Attention {
                     wq,
@@ -383,6 +439,7 @@ impl Session<'_> {
                     if let Some(w) = k_norm {
                         g.rms_norm(st.k.ptr, w.ptr, st.k.ptr, n * c.n_head_kv, hd, c.rms_eps)?;
                     }
+                    gpu_mark!(1);
                     g.rope(st.q.ptr, st.rope.ptr, n, c.n_head, hd, c.rope_dim, neox)?;
                     g.rope(st.k.ptr, st.rope.ptr, n, c.n_head_kv, hd, c.rope_dim, neox)?;
                     let (kc, vc) = (
@@ -390,6 +447,7 @@ impl Session<'_> {
                         st.v_cache.at(kv_slot * layer_cache),
                     );
                     g.kv_store(st.k.ptr, st.v.ptr, kc, vc, kvd, start, n)?;
+                    gpu_mark!(2);
                     g.attention(
                         st.q.ptr,
                         kc,
@@ -407,7 +465,9 @@ impl Session<'_> {
                     if c.attn_gated {
                         g.sigmoid_mul(st.attn.ptr, st.attn_gate.ptr, n * qd)?;
                     }
+                    gpu_mark!(3);
                     g.matmul_matrix(wo, st.attn.ptr, st.proj.ptr, n)?;
+                    gpu_mark!(4);
                 }
                 GpuMixer::Ssm {
                     qkv,
@@ -428,6 +488,7 @@ impl Session<'_> {
                     g.matmul_matrix(gate, st.xn.ptr, st.ssm_z.ptr, n)?;
                     g.matmul_matrix(alpha, st.xn.ptr, st.ssm_alpha.ptr, n)?;
                     g.matmul_matrix(beta, st.xn.ptr, st.ssm_beta.ptr, n)?;
+                    gpu_mark!(1);
                     let conv_stride = width * (sc.conv_kernel - 1) * 4;
                     let matrix_stride = sc.time_step_rank * shd * shd * 4;
                     let conv = st.ssm_conv.at(state_slot * conv_stride);
@@ -456,19 +517,30 @@ impl Session<'_> {
                             c.rms_eps,
                         )?;
                     }
+                    gpu_mark!(3);
                     g.matmul_matrix(out, st.ssm_out.ptr, st.proj.ptr, n)?;
+                    gpu_mark!(4);
                 }
             }
             g.add_inplace(st.x.ptr, st.proj.ptr, n * d)?;
             g.rms_norm(st.x.ptr, l.ffn_norm.ptr, st.xn.ptr, n, d, c.rms_eps)?;
+            gpu_mark!(0);
             g.matmul_matrix(&l.w_gate, st.xn.ptr, st.gate.ptr, n)?;
             g.matmul_matrix(&l.w_up, st.xn.ptr, st.up.ptr, n)?;
             g.swiglu(st.gate.ptr, st.up.ptr, n * ff)?;
+            gpu_mark!(5);
             g.matmul_matrix(&l.w_down, st.gate.ptr, st.proj.ptr, n)?;
+            gpu_mark!(6);
             g.add_inplace(st.x.ptr, st.proj.ptr, n * d)?;
+            gpu_mark!(0);
         }
         let first = match rows {
-            Rows::None => return Ok(true),
+            Rows::None => {
+                if let Some(trace) = trace {
+                    trace.finish(&mut self.profiler)?;
+                }
+                return Ok(true);
+            }
             Rows::Last => n - 1,
             Rows::All => 0,
         };
@@ -478,10 +550,17 @@ impl Session<'_> {
                 let x = st.x.at(first * d * 4);
                 g.rms_norm(x, norm.ptr, st.xn.ptr, count, d, c.rms_eps)?;
                 g.matmul_matrix(head, st.xn.ptr, logits.ptr, count)?;
+                gpu_mark!(7);
+                if let Some(trace) = trace {
+                    trace.finish(&mut self.profiler)?;
+                }
                 logits.read(&mut self.logits[..count * c.n_vocab])?;
                 Ok(true)
             }
             _ => {
+                if let Some(trace) = trace {
+                    trace.finish(&mut self.profiler)?;
+                }
                 st.x.read(&mut self.x[..n * d])?;
                 Ok(false)
             }

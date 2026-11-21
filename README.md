@@ -123,7 +123,7 @@ kllm chat MODEL.gguf
 kllm serve MODEL.gguf [--host 127.0.0.1] [--port 8787] [--context N] [--api-key KEY]
 kllm perplexity MODEL.gguf --file TEXT [--context 512] [--chunks N]
 kllm compare REFERENCE.gguf TEST.gguf --file TEXT [--context 512] [--chunks N]
-kllm bench MODEL.gguf [-p 128] [-n 64] [--profile]
+kllm bench MODEL.gguf [-p 128] [-n 64] [--profile] [--json]
 kllm devices
 ```
 
@@ -369,7 +369,14 @@ equivalent-size engine microbenchmarks, not identical-token chat trials. The
 full report includes the 30B run, exact commands, hashes, every sample, host
 load and limitations: [evals/credible-2026-11-17/](evals/credible-2026-11-17/).
 
-`kllm bench --profile` prints a per-phase breakdown.
+`kllm bench --profile` prints a per-phase breakdown. GPU phases use CUDA
+events, so they report device execution time rather than host-side kernel
+launch time. Add `--json` for a reproducible record containing every sample,
+the command, hardware and GPU placement; for example:
+
+```sh
+kllm bench model.gguf --gpu-only --profile --json > gpu-bench.json
+```
 
 ## Development
 

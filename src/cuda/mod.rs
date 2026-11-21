@@ -27,6 +27,7 @@ type CuDevice = c_int;
 type CuContext = *mut c_void;
 type CuModule = *mut c_void;
 type CuFunction = *mut c_void;
+type CuEvent = *mut c_void;
 pub type DevicePtr = u64;
 
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
@@ -72,6 +73,11 @@ struct Api {
     cuDevicePrimaryCtxRelease: unsafe extern "C" fn(CuDevice) -> CuResult,
     cuCtxSetCurrent: unsafe extern "C" fn(CuContext) -> CuResult,
     cuCtxSynchronize: unsafe extern "C" fn() -> CuResult,
+    cuEventCreate: unsafe extern "C" fn(*mut CuEvent, c_uint) -> CuResult,
+    cuEventDestroy: unsafe extern "C" fn(CuEvent) -> CuResult,
+    cuEventRecord: unsafe extern "C" fn(CuEvent, *mut c_void) -> CuResult,
+    cuEventSynchronize: unsafe extern "C" fn(CuEvent) -> CuResult,
+    cuEventElapsedTime: unsafe extern "C" fn(*mut f32, CuEvent, CuEvent) -> CuResult,
     cuModuleLoadDataEx: unsafe extern "C" fn(
         *mut CuModule,
         *const c_void,
@@ -133,6 +139,11 @@ impl Api {
             cuDevicePrimaryCtxRelease: sym!("cuDevicePrimaryCtxRelease_v2"),
             cuCtxSetCurrent: sym!("cuCtxSetCurrent"),
             cuCtxSynchronize: sym!("cuCtxSynchronize"),
+            cuEventCreate: sym!("cuEventCreate"),
+            cuEventDestroy: sym!("cuEventDestroy_v2"),
+            cuEventRecord: sym!("cuEventRecord"),
+            cuEventSynchronize: sym!("cuEventSynchronize"),
+            cuEventElapsedTime: sym!("cuEventElapsedTime"),
             cuModuleLoadDataEx: sym!("cuModuleLoadDataEx"),
             cuModuleUnload: sym!("cuModuleUnload"),
             cuModuleGetFunction: sym!("cuModuleGetFunction"),
@@ -404,6 +415,21 @@ impl Gpu {
         self.bind()?;
         // SAFETY: no arguments.
         check(unsafe { (self.api.cuCtxSynchronize)() }, "kernel execution")
+    }
+
+    /// Create a timestamp event on this GPU's legacy default stream.
+    pub(crate) fn event(self: &Arc<Self>) -> Result<CudaEventHandle, CudaError> {
+        self.bind()?;
+        let mut event = std::ptr::null_mut();
+        // SAFETY: valid out-pointer; flag zero requests a timing event.
+        check(
+            unsafe { (self.api.cuEventCreate)(&mut event, 0) },
+            "cuEventCreate",
+        )?;
+        Ok(CudaEventHandle {
+            gpu: Arc::clone(self),
+            event,
+        })
     }
 
     fn launch(
@@ -835,6 +861,57 @@ impl Drop for Gpu {
             let _ = (self.api.cuCtxSetCurrent)(self.context);
             let _ = (self.api.cuModuleUnload)(self.module);
             let _ = (self.api.cuDevicePrimaryCtxRelease)(self.device);
+        }
+    }
+}
+
+/// A timing-capable CUDA event. Events are only allocated by the optional
+/// profiler, never on the normal inference path.
+pub(crate) struct CudaEventHandle {
+    gpu: Arc<Gpu>,
+    event: CuEvent,
+}
+
+impl CudaEventHandle {
+    pub(crate) fn record(&self) -> Result<(), CudaError> {
+        self.gpu.bind()?;
+        // SAFETY: the event belongs to this context; null is the default stream.
+        check(
+            unsafe { (self.gpu.api.cuEventRecord)(self.event, std::ptr::null_mut()) },
+            "cuEventRecord",
+        )
+    }
+
+    pub(crate) fn synchronize(&self) -> Result<(), CudaError> {
+        self.gpu.bind()?;
+        // SAFETY: the event remains alive for this call.
+        check(
+            unsafe { (self.gpu.api.cuEventSynchronize)(self.event) },
+            "cuEventSynchronize",
+        )
+    }
+
+    /// GPU elapsed time from `start` to this event, in milliseconds.
+    pub(crate) fn elapsed_from(&self, start: &Self) -> Result<f32, CudaError> {
+        self.gpu.bind()?;
+        let mut milliseconds = 0.0;
+        // SAFETY: both recorded events belong to the same live context.
+        check(
+            unsafe {
+                (self.gpu.api.cuEventElapsedTime)(&mut milliseconds, start.event, self.event)
+            },
+            "cuEventElapsedTime",
+        )?;
+        Ok(milliseconds)
+    }
+}
+
+impl Drop for CudaEventHandle {
+    fn drop(&mut self) {
+        if self.gpu.bind().is_ok() {
+            // SAFETY: this handle owns the event. Drop cannot report a driver
+            // shutdown error, so the result is intentionally ignored.
+            unsafe { (self.gpu.api.cuEventDestroy)(self.event) };
         }
     }
 }

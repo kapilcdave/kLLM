@@ -49,7 +49,7 @@ usage:
   kllm perplexity MODEL.gguf --file TEXT [--context 512] [--chunks N] [--threads N] [--gpu-layers N|auto] [--gpu-only]
   kllm compare REFERENCE.gguf TEST.gguf --file TEXT [--context 512] [--chunks N] [--threads N]
   kllm devices
-  kllm bench MODEL.gguf [-p 128] [-n 64] [--threads N] [--repeat 3] [--profile] [--gpu-layers N|auto] [--gpu-only]";
+  kllm bench MODEL.gguf [-p 128] [-n 64] [--threads N] [--repeat 3] [--profile] [--json] [--gpu-layers N|auto] [--gpu-only]";
 
 struct Args(Vec<String>);
 
@@ -1240,27 +1240,11 @@ fn cmd_bench(args: &Args) -> Result<(), String> {
         }
         tg.push(n_gen as f64 / start.elapsed().as_secs_f64());
     }
-    let mut breakdown = Vec::new();
+    let mut profiles = Vec::new();
     if profile {
         // Extra runs with timing on, so timing cost is not in pp/tg above.
         let mut report = |label: &str, session: &Session, total: f64, tokens: usize| {
-            breakdown.push(format!(
-                "{label} ({:.3} ms/token):",
-                total * 1e3 / tokens as f64
-            ));
-            let mut accounted = 0.0;
-            for (name, t) in kllm::model::PHASES.iter().zip(session.profiler.totals) {
-                accounted += t.as_secs_f64();
-                breakdown.push(format!(
-                    "  {name:>14}: {:5.1}%",
-                    100.0 * t.as_secs_f64() / total
-                ));
-            }
-            breakdown.push(format!(
-                "  {:>14}: {:5.1}%",
-                "other",
-                100.0 * (total - accounted) / total
-            ));
+            profiles.push((label.to_string(), total, tokens, session.profiler.totals));
         };
         session.truncate(0);
         session.set_profiling(true);
@@ -1295,6 +1279,99 @@ fn cmd_bench(args: &Args) -> Result<(), String> {
     let (pp_mean, pp_sd, pp_best) = stats(&pp);
     let (tg_mean, tg_sd, tg_best) = stats(&tg);
     let bandwidth = model.weight_bytes() as f64 * tg_best / (1024.0 * MIB);
+    if args.has("--json") {
+        use kllm::json::Value as J;
+        let number_array =
+            |values: &[f64]| J::Array(values.iter().copied().map(J::Number).collect());
+        let metric = |best: f64, mean: f64, sd: f64, samples: &[f64]| {
+            J::Object(vec![
+                ("best_tokens_per_second".into(), J::Number(best)),
+                ("mean_tokens_per_second".into(), J::Number(mean)),
+                ("sd_tokens_per_second".into(), J::Number(sd)),
+                ("samples_tokens_per_second".into(), number_array(samples)),
+            ])
+        };
+        let profile_json = profiles
+            .iter()
+            .map(|(label, total, tokens, phases)| {
+                let phase_json = kllm::model::PHASES
+                    .iter()
+                    .zip(phases)
+                    .map(|(name, elapsed)| {
+                        J::Object(vec![
+                            ("name".into(), J::String((*name).into())),
+                            ("seconds".into(), J::Number(elapsed.as_secs_f64())),
+                        ])
+                    })
+                    .collect();
+                J::Object(vec![
+                    ("workload".into(), J::String(label.clone())),
+                    ("tokens".into(), J::Number(*tokens as f64)),
+                    ("wall_seconds".into(), J::Number(*total)),
+                    ("phases".into(), J::Array(phase_json)),
+                ])
+            })
+            .collect();
+        #[cfg(feature = "cuda")]
+        let placement = {
+            let placed = model.offloaded();
+            J::Object(vec![
+                (
+                    "device".into(),
+                    model.gpu_name().map_or(J::Null, |s| J::String(s.into())),
+                ),
+                ("layers".into(), J::Number(placed.gpu_layers as f64)),
+                ("head".into(), J::Bool(placed.head)),
+                ("weight_bytes".into(), J::Number(placed.weight_bytes as f64)),
+            ])
+        };
+        #[cfg(not(feature = "cuda"))]
+        let placement = J::Null;
+        let command = std::iter::once("kllm".to_string())
+            .chain(args.0.iter().cloned())
+            .map(J::String)
+            .collect();
+        let document = J::Object(vec![
+            ("schema".into(), J::Number(1.0)),
+            ("model".into(), J::String(path.into())),
+            (
+                "weight_types".into(),
+                J::Array(
+                    model
+                        .weight_types()
+                        .into_iter()
+                        .map(|s| J::String(s.into()))
+                        .collect(),
+                ),
+            ),
+            ("command".into(), J::Array(command)),
+            (
+                "hardware".into(),
+                J::Object(vec![
+                    ("cpu".into(), J::String(cpu_name())),
+                    ("threads".into(), J::Number(threads as f64)),
+                    (
+                        "cpu_kernels".into(),
+                        J::String(kernels::kernel_name().into()),
+                    ),
+                    ("gpu_placement".into(), placement),
+                ]),
+            ),
+            (
+                "workload".into(),
+                J::Object(vec![
+                    ("prompt_tokens".into(), J::Number(n_prompt as f64)),
+                    ("generated_tokens".into(), J::Number(n_gen as f64)),
+                    ("repeats".into(), J::Number(repeats as f64)),
+                ]),
+            ),
+            ("prompt".into(), metric(pp_best, pp_mean, pp_sd, &pp)),
+            ("generation".into(), metric(tg_best, tg_mean, tg_sd, &tg)),
+            ("profile".into(), J::Array(profile_json)),
+        ]);
+        out!("{}", document.to_json());
+        return Ok(());
+    }
     out!("model:      {path}");
     out!("types:      {}", model.weight_types().join(", "));
     out!(
@@ -1308,10 +1385,23 @@ fn cmd_bench(args: &Args) -> Result<(), String> {
         "tg{n_gen}:       {tg_best:8.1} tok/s best  (mean {tg_mean:.1} ± {tg_sd:.1}), \
          ~{bandwidth:.1} GiB/s of weights"
     );
-    if !breakdown.is_empty() {
+    if !profiles.is_empty() {
         out!("profile:");
-        for line in breakdown {
-            out!("  {line}");
+        for (label, total, tokens, phases) in profiles {
+            out!("  {label} ({:.3} ms/token):", total * 1e3 / tokens as f64);
+            let mut accounted = 0.0;
+            for (name, elapsed) in kllm::model::PHASES.iter().zip(phases) {
+                accounted += elapsed.as_secs_f64();
+                out!(
+                    "    {name:>14}: {:5.1}%",
+                    100.0 * elapsed.as_secs_f64() / total
+                );
+            }
+            out!(
+                "    {:>14}: {:5.1}%",
+                "other",
+                100.0 * (total - accounted) / total
+            );
         }
     }
     Ok(())
