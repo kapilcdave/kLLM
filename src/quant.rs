@@ -22,6 +22,8 @@ pub enum GgmlType {
     Q5K,
     Q6K,
     Q8K,
+    /// 4-bit non-linear importance quantization (32 values per block).
+    IQ4NL,
 }
 
 pub const QK_K: usize = 256;
@@ -43,6 +45,7 @@ impl GgmlType {
             13 => Self::Q5K,
             14 => Self::Q6K,
             15 => Self::Q8K,
+            20 => Self::IQ4NL,
             30 => Self::BF16,
             _ => return None,
         })
@@ -64,6 +67,7 @@ impl GgmlType {
             Self::Q5K => 13,
             Self::Q6K => 14,
             Self::Q8K => 15,
+            Self::IQ4NL => 20,
             Self::BF16 => 30,
         }
     }
@@ -85,6 +89,7 @@ impl GgmlType {
             Self::Q5K => "Q5_K",
             Self::Q6K => "Q6_K",
             Self::Q8K => "Q8_K",
+            Self::IQ4NL => "IQ4_NL",
         }
     }
 
@@ -92,7 +97,13 @@ impl GgmlType {
     pub fn block_elements(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
-            Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Q8_1 => 32,
+            Self::Q4_0
+            | Self::Q4_1
+            | Self::Q5_0
+            | Self::Q5_1
+            | Self::Q8_0
+            | Self::Q8_1
+            | Self::IQ4NL => 32,
             Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K => QK_K,
         }
     }
@@ -114,6 +125,7 @@ impl GgmlType {
             Self::Q5K => 176,
             Self::Q6K => 210,
             Self::Q8K => 292,
+            Self::IQ4NL => 18,
         }
     }
 
@@ -252,6 +264,19 @@ pub fn dequantize_block(kind: GgmlType, block: &[u8], out: &mut [f32]) {
             let d = half(block, 0);
             for (o, &q) in out.iter_mut().zip(&block[2..34]) {
                 *o = (q as i8) as f32 * d;
+            }
+        }
+        GgmlType::IQ4NL => {
+            // ggml's non-linear codebook. As with Q4_0, the low nibbles
+            // encode the first 16 values and the high nibbles the second 16.
+            const VALUES: [i8; 16] = [
+                -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+            ];
+            let d = half(block, 0);
+            let qs = &block[2..18];
+            for j in 0..16 {
+                out[j] = VALUES[(qs[j] & 0x0f) as usize] as f32 * d;
+                out[j + 16] = VALUES[(qs[j] >> 4) as usize] as f32 * d;
             }
         }
         GgmlType::Q2K => dequantize_q2k(block, out),
@@ -578,6 +603,25 @@ mod tests {
             for (a, b) in block.iter().zip(deq) {
                 assert!((a - b).abs() <= amax / 8.0 + 1e-3, "{a} vs {b}");
             }
+        }
+    }
+
+    #[test]
+    fn iq4_nl_uses_ggml_codebook_and_nibble_order() {
+        const VALUES: [f32; 16] = [
+            -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0,
+            69.0, 89.0, 113.0,
+        ];
+        let mut block = vec![0_u8; 18];
+        block[..2].copy_from_slice(&f32_to_f16(0.5).to_le_bytes());
+        for (i, q) in block[2..].iter_mut().enumerate() {
+            *q = i as u8 | ((15 - i) as u8) << 4;
+        }
+        let mut out = [0.0; 32];
+        dequantize_row(GgmlType::IQ4NL, &block, &mut out);
+        for i in 0..16 {
+            assert_eq!(out[i], 0.5 * VALUES[i]);
+            assert_eq!(out[i + 16], 0.5 * VALUES[15 - i]);
         }
     }
 

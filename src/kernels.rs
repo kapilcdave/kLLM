@@ -39,9 +39,12 @@ pub enum DotInput {
 
 pub fn dot_input(kind: GgmlType) -> DotInput {
     match kind {
-        GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q8_0 => {
-            DotInput::Q8_0
-        }
+        GgmlType::Q4_0
+        | GgmlType::Q4_1
+        | GgmlType::Q5_0
+        | GgmlType::Q5_1
+        | GgmlType::Q8_0
+        | GgmlType::IQ4NL => DotInput::Q8_0,
         GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => {
             DotInput::Q8K
         }
@@ -213,6 +216,7 @@ pub fn dot(kind: GgmlType, row: &[u8], x: &Prepared<'_>) -> f32 {
                 (GgmlType::Q4K, Prepared::Q8K(x)) => return avx2::q4k_n(row, [x])[0],
                 (GgmlType::Q5K, Prepared::Q8K(x)) => return avx2::dot_q5k(row, x),
                 (GgmlType::Q6K, Prepared::Q8K(x)) => return avx2::q6k_n(row, [x])[0],
+                (GgmlType::IQ4NL, Prepared::Q8_0(x)) => return avx2::iq4_nl_n(row, [x])[0],
                 _ => {}
             }
         }
@@ -316,6 +320,7 @@ pub fn dot_multi(
                 GgmlType::Q3K => groups!(Q8K, q3k_n),
                 GgmlType::Q4K => groups!(Q8K, q4k_n),
                 GgmlType::Q6K => groups!(Q8K, q6k_n),
+                GgmlType::IQ4NL => groups!(Q8_0, iq4_nl_n),
                 _ => {}
             }
         }
@@ -407,6 +412,22 @@ pub fn dot_scalar(kind: GgmlType, row: &[u8], x: &Prepared<'_>) -> f32 {
                 sum as f32 * half(w, 0) * a.d
             })
             .sum(),
+        (GgmlType::IQ4NL, Prepared::Q8_0(x)) => {
+            const VALUES: [i8; 16] = [
+                -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+            ];
+            row.chunks_exact(18)
+                .zip(x)
+                .map(|(w, a)| {
+                    let mut sum = 0_i32;
+                    for j in 0..16 {
+                        sum += VALUES[(w[2 + j] & 0x0f) as usize] as i32 * a.qs[j] as i32;
+                        sum += VALUES[(w[2 + j] >> 4) as usize] as i32 * a.qs[j + 16] as i32;
+                    }
+                    sum as f32 * half(w, 0) * a.d
+                })
+                .sum()
+        }
         // Q2_K: sixteen sub-blocks of sixteen values, each with a 4-bit
         // scale and a 4-bit minimum packed into one byte. Sub-block j takes
         // its quants from byte 16 + 32*(j/8) + 16*(j%2) of the block, shifted
@@ -1389,6 +1410,41 @@ mod avx2 {
         acc.map(|a| hsum(a))
     }
 
+    /// IQ4_NL against Q8_0 activations. The codebook lookup is shared by
+    /// every query column, which matters for prompt batches and routed MoE.
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn iq4_nl_n<const N: usize>(row: &[u8], xs: [&[BlockQ8_0]; N]) -> [f32; N] {
+        const VALUES: [i8; 16] = [
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        ];
+        let mask = _mm256_set1_epi8(0x0f);
+        let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(VALUES.as_ptr() as *const __m128i));
+        let mut acc = [_mm256_setzero_ps(); N];
+        let w = row.as_ptr();
+        for b in 0..row.len() / 18 {
+            let block = w.add(b * 18);
+            let dw = half8(block);
+            let qs = _mm_loadu_si128(block.add(2) as *const __m128i);
+            let indices = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(qs, 4), qs), mask);
+            let q = _mm256_shuffle_epi8(table, indices);
+            let aq = _mm256_sign_epi8(q, q);
+            for j in 0..N {
+                let a = xs[j].get_unchecked(b);
+                let y = _mm256_loadu_si256(a.qs.as_ptr() as *const __m256i);
+                let p = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(aq, _mm256_sign_epi8(y, q)),
+                    _mm256_set1_epi16(1),
+                );
+                acc[j] = _mm256_fmadd_ps(
+                    _mm256_mul_ps(dw, _mm256_set1_ps(a.d)),
+                    _mm256_cvtepi32_ps(p),
+                    acc[j],
+                );
+            }
+        }
+        acc.map(|a| hsum(a))
+    }
+
     #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn q8_0_n<const N: usize>(row: &[u8], xs: [&[BlockQ8_0]; N]) -> [f32; N] {
         let mut acc = [_mm256_setzero_ps(); N];
@@ -2259,7 +2315,7 @@ mod tests {
         // Keep f16 scales finite and modest.
         let scale_offsets: &[usize] = match kind {
             GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q4_1 | GgmlType::Q5_1 => &[0, 2],
-            GgmlType::Q5_0 => &[0],
+            GgmlType::Q5_0 | GgmlType::IQ4NL => &[0],
             GgmlType::Q6K => &[208],
             // Q2_K keeps its scale and minimum at the end of the block.
             GgmlType::Q2K => &[80, 82],
@@ -2275,7 +2331,7 @@ mod tests {
     }
 
     /// Types whose blocks can be filled with random bytes (finite scales).
-    const RANDOM_TYPES: [GgmlType; 8] = [
+    const RANDOM_TYPES: [GgmlType; 9] = [
         GgmlType::Q2K,
         GgmlType::Q3K,
         GgmlType::Q4K,
@@ -2284,6 +2340,7 @@ mod tests {
         GgmlType::Q4_1,
         GgmlType::Q5_0,
         GgmlType::Q5_1,
+        GgmlType::IQ4NL,
     ];
 
     /// A random 1024-element row.

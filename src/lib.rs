@@ -12,6 +12,7 @@ pub mod cpu;
 pub mod cuda;
 pub mod eval;
 pub mod gguf;
+pub mod inkling2;
 pub mod json;
 pub mod kernels;
 pub mod model;

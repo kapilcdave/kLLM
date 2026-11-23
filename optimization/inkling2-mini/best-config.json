@@ -1,0 +1,15 @@
+{
+  "model": "/home/kapil/ai/models/Inkling-2-Mini/Inkling-2-Mini-IQ4_NL.gguf",
+  "sha256": "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4",
+  "binary": "/home/kapil/kllm/optimization/inkling2-mini/kllm-baseline",
+  "threads": 4,
+  "context": 512,
+  "governor": "powersave",
+  "llama_cpp": "b12617 CPU, ngl 0, flash attention off, mmap, IQ4 expert repack off",
+  "kllm_decode_tok_s": 5.25,
+  "llama_decode_tok_s": 2.63,
+  "samples": 6,
+  "decode_tokens": 32,
+  "greedy_tokens_match": true,
+  "note": "Quiet runs, each engine alone. Median is the mean of the two central samples. Eight threads was slower. Q2_K made llama.cpp faster than kllm."
+}

@@ -49,7 +49,8 @@ usage:
   kllm perplexity MODEL.gguf --file TEXT [--context 512] [--chunks N] [--threads N] [--gpu-layers N|auto] [--gpu-only]
   kllm compare REFERENCE.gguf TEST.gguf --file TEXT [--context 512] [--chunks N] [--threads N]
   kllm devices
-  kllm bench MODEL.gguf [-p 128] [-n 64] [--threads N] [--repeat 3] [--profile] [--json] [--gpu-layers N|auto] [--gpu-only]";
+  kllm bench MODEL.gguf [-p 128] [-n 64] [--threads N] [--repeat 3] [--profile] [--json] [--gpu-layers N|auto] [--gpu-only]
+  kllm inkling MODEL.gguf --tokens ID,ID,... [-n N] [--context N] [--threads N] [--top K] [--ignore-eos]";
 
 struct Args(Vec<String>);
 
@@ -115,6 +116,7 @@ fn run(args: &Args) -> Result<(), String> {
         Some("compare") => cmd_compare(args),
         Some("bench") => cmd_bench(args),
         Some("devices") => cmd_devices(),
+        Some("inkling") => cmd_inkling(args),
         Some("help" | "--help" | "-h") => {
             println!("{USAGE}");
             Ok(())
@@ -310,6 +312,36 @@ fn plan_shape(info: &GgufInfo) -> Result<(usize, u64, u64), String> {
     let embd = int("embedding_length").ok_or("GGUF has no embedding_length")?;
     let key = int("attention.key_length").unwrap_or(embd / heads.max(1));
     let value = int("attention.value_length").unwrap_or(key);
+    if info.architecture() == Some("inkling2_loop") {
+        // The GGUF stores 24 physical blocks, but each visit to the loop core
+        // owns separate KV and short-convolution state. Inkling 2 Mini visits
+        // [6, 18) three times, hence 48 cache slots. Keep the planner's
+        // per-physical-layer interface by averaging those slots across the
+        // stored blocks. This is conservative once a context exceeds the
+        // sliding window, because this planner does not split local and
+        // global cache lengths yet.
+        let start = int("loop.start").ok_or("GGUF has no loop.start")? as usize;
+        let end = int("loop.end").ok_or("GGUF has no loop.end")? as usize;
+        let passes = int("loop.count").ok_or("GGUF has no loop.count")? as usize;
+        if passes == 0 || start >= end || end > layers {
+            return Err("GGUF has an invalid Inkling loop".into());
+        }
+        let slots = layers
+            .checked_add((passes - 1).saturating_mul(end - start))
+            .ok_or("Inkling cache-slot count overflow")?;
+        let per_slot = kv_heads
+            .checked_mul(key + value)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or("Inkling KV size overflow")?;
+        let total = per_slot
+            .checked_mul(slots as u64)
+            .ok_or("Inkling KV size overflow")?;
+        return Ok((
+            layers,
+            total.div_ceil(layers as u64),
+            int("context_length").unwrap_or(4096),
+        ));
+    }
     // Conservative for hybrid models, where only some layers keep a KV cache.
     Ok((
         layers,
@@ -417,9 +449,15 @@ fn cmd_plan_model(args: &Args) -> Result<(), String> {
     );
     out!("  CPU KV cache:     {:>8.2} GiB", gib(p.cpu_kv_bytes));
     if Config::from_gguf(&info).is_err() {
-        out!(
-            "  note: kLLM cannot run this architecture yet; KV estimate assumes every layer has attention"
-        );
+        if info.architecture() == Some("inkling2_loop") {
+            out!(
+                "  note: execution support is in progress; KV includes every loop visit (short-convolution state is not yet included)"
+            );
+        } else {
+            out!(
+                "  note: kLLM cannot run this architecture yet; KV estimate assumes every layer has attention"
+            );
+        }
     }
     if !p.head_on_gpu && p.gpu_layers as usize == layers {
         out!(
@@ -745,6 +783,77 @@ fn ram_budget(args: &Args, session_bytes: u64) -> Result<Option<u64>, String> {
             Ok(Some(bytes_from_gib(gib)?))
         }
     }
+}
+
+/// Inkling 2 Mini. Token ids come from llama.cpp (`llama-tokenize`); kllm
+/// does not implement the inkling2 pre-tokenizer.
+fn cmd_inkling(args: &Args) -> Result<(), String> {
+    let path = args.positional(1, "GGUF path")?;
+    let threads = init_threads(args)?;
+    let spec = args
+        .value(&["--tokens"])?
+        .ok_or("usage: missing --tokens ID,ID,...")?;
+    let tokens = parse_token_ids(spec)?;
+    let n_predict: usize = args.or(&["-n", "--n-predict"], 32)?;
+    let context: usize = args.or(&["--context", "-c"], 512)?;
+    let top: usize = args.or(&["--top"], 8)?;
+    let ignore_eos = args.has("--ignore-eos");
+    let governor = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+        .unwrap_or_default();
+    let governor = governor.trim();
+    eprintln!(
+        "kllm inkling: {threads} threads, context {context}, cpu governor {}",
+        if governor.is_empty() {
+            "unknown"
+        } else {
+            governor
+        }
+    );
+    let report = kllm::inkling2::generate(path, &tokens, n_predict, context, ignore_eos, top)?;
+    let gen_steps = report.generated.len();
+    eprintln!(
+        "kllm: prompt {} tokens in {:.3} s ({:.2} tok/s) | generated {gen_steps} tokens in {:.3} s ({:.2} tok/s)",
+        report.prompt_tokens,
+        report.prompt_secs,
+        report.prompt_tokens as f64 / report.prompt_secs.max(1e-9),
+        report.gen_secs,
+        gen_steps as f64 / report.gen_secs.max(1e-9)
+    );
+    if !report.prompt_top.is_empty() {
+        eprint!("kllm: prompt top:");
+        for (id, logit) in &report.prompt_top {
+            eprint!(" {id}:{logit:.4}");
+        }
+        eprintln!();
+    }
+    println!(
+        "{}",
+        report
+            .generated
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    Ok(())
+}
+
+fn parse_token_ids(spec: &str) -> Result<Vec<u32>, String> {
+    let mut tokens = Vec::new();
+    for piece in spec.split(|c: char| c == ',' || c.is_whitespace()) {
+        if piece.is_empty() {
+            continue;
+        }
+        tokens.push(
+            piece
+                .parse::<u32>()
+                .map_err(|_| format!("invalid token id {piece:?}"))?,
+        );
+    }
+    if tokens.is_empty() {
+        return Err("--tokens parsed to nothing".into());
+    }
+    Ok(tokens)
 }
 
 /// Emit only complete UTF-8 sequences; tokens can split a character.

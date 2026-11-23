@@ -104,14 +104,15 @@ Building without the GPU backend: `cargo build --release --no-default-features`.
 | | |
 |---|---|
 | **Architectures** | `llama` (Llama 1–3, Mistral, SmolLM, TinyLlama), `qwen2`, `qwen3`, `qwen3moe`. A 17.3 GiB mixture of experts runs on a 16 GiB machine: see [docs/MOE.md](docs/MOE.md) |
-| **Weight types** | Validated end to end against llama.cpp on real models, by perplexity *and* KL divergence: F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K. F32 is kernel-tested only |
+| **Weight types** | Validated end to end against llama.cpp on real models, by perplexity *and* KL divergence: F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K. F32 and IQ4_NL are kernel-tested only |
 | **Tokenizers** | GPT-2 byte-level BPE (gpt2, smollm, llama3, qwen2 pre-tokenizers) and SentencePiece; special tokens; byte-exact with llama.cpp on the fixtures |
 | **GGUF parsing** | Full metadata and tensor directory; every length is bounds-checked against the file before allocation; payloads are memory-mapped |
 | **Execution** | CPU: batched prefill, f16 KV cache, AVX2/FMA/F16C kernels, an AArch64 NEON Q4_0 kernel, and a portable scalar fallback |
 | **Sampling** | Greedy, temperature, top-k, top-p, min-p, repetition penalty, seeded |
 | **Planning** | Per-layer VRAM/RAM placement from real tensor sizes and KV costs |
-| **CUDA** | Kernels for all weight types, coalesced struct-of-arrays matvecs for Q4_0/Q8_0/Q4_K/Q6_K, KV cache in VRAM. Perplexity matches llama.cpp on the GPU as closely as on the CPU (`tests/gpu.rs`) |
+| **CUDA** | Kernels for all end-to-end validated weight types, coalesced struct-of-arrays matvecs for Q4_0/Q8_0/Q4_K/Q6_K, KV cache in VRAM. IQ4_NL is CPU-only for now. Perplexity matches llama.cpp on the GPU as closely as on the CPU (`tests/gpu.rs`) |
 | **Qwen3.5** | `qwen35` dense 4B/9B Q4_K_M supports CPU and CUDA gated attention/DeltaNet; the GPU keeps recurrent state resident and allocates KV only for attention blocks. CPU 4B perplexity is within 0.27% of llama.cpp. The 35B-A3B still needs routed GPU execution and IQ2_XXS. See [docs/QWEN35.md](docs/QWEN35.md) |
+| **Inkling 2 Mini** | Text inference supports the 24 physical blocks, 48 logical cache slots, relative attention, short convolution, loop-message controllers, SiTU MoE and IQ4_NL AVX2/FMA decode. A 32-token greedy continuation matches llama.cpp b12617. Token ids must currently be supplied directly; vision is not implemented. See [docs/INKLING2.md](docs/INKLING2.md) |
 
 ## Commands
 
