@@ -63,12 +63,31 @@ same page cache and DRAM bandwidth.
 | --- | ---: | ---: | --- |
 | IQ4_NL, each engine alone | 2.63 tok/s | 5.25 tok/s | all 32 tokens |
 | IQ4_NL, interleaved | 2.39 tok/s | 4.13 tok/s | all six runs |
-| Q2_K, interleaved | 7.15 tok/s | 5.82 tok/s | first five tokens |
+| Q2_K, interleaved, old kernel | 7.15 tok/s | 5.82 tok/s | first five tokens |
+| Q2_K, kLLM only, multi-row kernel | — | 6.31 tok/s | all 32 tokens vs llama.cpp |
+| Q2_K, interleaved, Q3_K gemv, load 2.6–10 | 3.16 tok/s | 5.07 tok/s | all 32 tokens, all six runs |
 
 The 10.1 GiB Q2_K file is a second quantization of the 16.4 GiB IQ4_NL file.
-Its sixth-token split is a near tie rather than a graph error: kLLM separates
-the top two candidates by 0.006 logits. The Q2_K file is therefore both a
-quality loss and, until its kernels improve, slower in kLLM than llama.cpp.
+The old kernel split from llama.cpp at token six on a 0.006-logit near tie.
+The multi-row Q2_K kernel matches llama.cpp for the whole 32-token greedy
+continuation. In a powersave kLLM-only gate the old binary scored 5.29 and
+5.47 tok/s on either side of 6.31. That window was slower than the earlier
+interleaved 7.15 vs 5.82 run, and the one llama.cpp pass taken at the end of
+it started at load 2.04 and is not a speed result. The published interleaved
+llama.cpp number is still 7.15 tok/s. A later loaded window, with expert
+repack on and load climbing from 2.6 to 10, reran both engines: the Q3_K gemv
+scored 5.07 tok/s against llama.cpp at 3.16 tok/s, and every sample matched
+all 32 greedy tokens. That window does not replace the quiet 7.15.
+
+Long context is a separate measurement. The runner allocates one f32 KV slot
+per visit, up to context 8192. Twenty physical blocks are sliding-window 1024,
+and the loop makes 40 of the 48 visits sliding. The other 8 visits keep the
+whole prompt. Attention now stores each head contiguously, sums the 128-wide
+dot in f64, and skips positions outside the sliding window. On 2026-11-24 a
+2048-token prompt at context 4096, four threads, Q2_K, expert repack off:
+kLLM prefill 4.67 tok/s and decode 4.41 tok/s, llama.cpp b12617 prefill 4.85
+and decode 4.02. The first six generated tokens match. The seventh is a 0.14
+logit gap. Context 512 still matches all 32 tokens.
 
 Eight decode threads reduce IQ4_NL throughput to 3.91 tok/s, so four remains
 the default for this four-core/eight-thread machine. Expert repacking is also
@@ -85,17 +104,41 @@ largest buckets:
 
 | matrix kind and shape | measured bandwidth |
 | --- | ---: |
-| Q2_K 2304x2304 experts | 11.6 GB/s |
-| Q3_K 2304x3072 attention output | 5.8 GB/s |
-| Q3_K 1024x2304 values | 5.7 GB/s |
+| Q2_K 2304x2304 experts | 19.4 GB/s |
+| Q3_K 2304x3072 attention output | 16.4 GB/s |
+| Q3_K 1024x2304 values | 15.7 GB/s |
 
 Several plausible changes improved isolated kernels but failed the six-run
 decode gate: register-decoding Q2/Q3 scales, fusing all eight expert-up
 matvecs, and an eight-row Q3_K layout. Splitting Q2_K over four accumulator
-chains regressed the expert-shape microbenchmark. These rejected experiments
-are recorded in `optimization/inkling2-mini/ledger.jsonl`; none remain in the
-production path.
+chains regressed the expert-shape microbenchmark. Prefetching the next Q2/Q3
+block did not raise cold Q2 bandwidth. These rejected experiments are
+recorded in `optimization/inkling2-mini/ledger.jsonl` and are not in the
+production path. The multi-row Q2_K kernel passed that gate and stays. The Q3_K gemv
+ports llama.cpp's AVX2 dot: scales stay in registers, the high bit is
+subtracted in the integer product, and the horizontal sum happens once per
+row. On a loaded profile it moved the two attention shapes from about 5 GB/s
+to 16.4 and 15.7 GB/s. A four-row Q4_0 gemv and a prefetch wrapped around the
+existing Q4_0 row kernel were both slower in the model and are not dispatched.
 
 Enable shape profiling with `KLLM_INKLING_PROFILE=1`. The normal path pays no
 profiling cost. Future Q2/Q3 work should pass both the 2304x2304 kernel case
 and six paired full-model runs before it is kept.
+
+## 128K context on the 16 GiB reference machine
+
+Contexts above 8192 use symmetric per-KV-head Q8 cache vectors. The 40
+sliding-window visits use bounded 1024-token ring buffers, while the eight
+global visits retain the complete prefix. At 131072 tokens the combined K/V
+allocation is 2.14 GiB instead of the approximately 48 GiB required by the
+old all-f32, all-full-context layout. Set `KLLM_INKLING_Q8_KV=1` to exercise
+the same path at a short context for A/B testing.
+
+The Q2_K model passed a 128K allocation and one-token decode smoke test. A
+512-context greedy comparison produced the same 32 token ids with f32 and Q8
+KV. In a control/candidate/control run, after discarding the first cold
+control, the midmedians were 5.03, 5.70 and 5.59 tok/s. The candidate's 2%
+lead over the warm trailing control is inside noise, so this is a memory win,
+not a claimed speed win. A full 128K prefill, retrieval needle and soak have
+not been run; the current runner is token-id input only and is not wired into
+the OpenAI-compatible server.

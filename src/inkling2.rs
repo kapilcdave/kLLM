@@ -96,11 +96,73 @@ pub struct InklingSession {
     /// `[slot][pos][kv head][dim]`, filled in position order.
     k_cache: Vec<f32>,
     v_cache: Vec<f32>,
+    /// Long contexts use symmetric per-head Q8 storage. Sliding-window slots
+    /// are ring buffers; global slots retain the complete context.
+    k_cache_q8: Option<Q8KvCache>,
+    v_cache_q8: Option<Q8KvCache>,
     /// `[slot][time][channel]`. Time 0 is the oldest sample.
     conv: Vec<f32>,
     pos: usize,
     scratch: Scratch,
     logits: Vec<f32>,
+}
+
+struct Q8KvCache {
+    data: Vec<i8>,
+    scales: Vec<f32>,
+    slot_offsets: [usize; N_SLOT],
+    slot_caps: [usize; N_SLOT],
+}
+
+impl Q8KvCache {
+    fn new(context: usize, pattern: &[bool; N_PHYS]) -> Self {
+        let mut slot_offsets = [0usize; N_SLOT];
+        let mut slot_caps = [0usize; N_SLOT];
+        let mut vectors = 0usize;
+        for slot in 0..N_SLOT {
+            let phys = if slot < N_PHYS {
+                slot
+            } else {
+                CORE_START + (slot - N_PHYS) % CORE_LEN
+            };
+            let cap = if pattern[phys] {
+                context.min(SWA)
+            } else {
+                context
+            };
+            slot_offsets[slot] = vectors;
+            slot_caps[slot] = cap;
+            vectors += N_KV * cap;
+        }
+        Self {
+            data: vec![0; vectors * HEAD_DIM],
+            scales: vec![1.0; vectors],
+            slot_offsets,
+            slot_caps,
+        }
+    }
+
+    fn vector(&self, slot: usize, head: usize, pos: usize) -> usize {
+        self.slot_offsets[slot] + head * self.slot_caps[slot] + pos % self.slot_caps[slot]
+    }
+
+    fn store(&mut self, slot: usize, pos: usize, values: &[f32]) {
+        for head in 0..N_KV {
+            let src = &values[head * HEAD_DIM..(head + 1) * HEAD_DIM];
+            let vector = self.vector(slot, head, pos);
+            let at = vector * HEAD_DIM;
+            let max = src.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            let scale = if max > 0.0 { max / 127.0 } else { 1.0 };
+            self.scales[vector] = scale;
+            for (dst, &value) in self.data[at..at + HEAD_DIM].iter_mut().zip(src) {
+                *dst = (value / scale).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.data.len() + self.scales.len() * std::mem::size_of::<f32>()
+    }
 }
 
 pub struct GenerateReport {
@@ -261,16 +323,31 @@ impl InklingModel {
 
 impl InklingSession {
     pub fn new(model: InklingModel, context: usize) -> Result<Self, String> {
-        if !(1..=8192).contains(&context) {
-            return Err("inkling context for this runner must be 1..=8192".into());
+        if !(1..=131_072).contains(&context) {
+            return Err("inkling context for this runner must be 1..=131072".into());
         }
         let vocab = model.vocab_rows;
-        let kv = N_SLOT * context * N_KV * HEAD_DIM;
+        let long = context > 8192 || std::env::var_os("KLLM_INKLING_Q8_KV").is_some();
+        let kv = if long {
+            0
+        } else {
+            N_SLOT * context * N_KV * HEAD_DIM
+        };
+        let k_cache_q8 = long.then(|| Q8KvCache::new(context, &model.swa));
+        let v_cache_q8 = long.then(|| Q8KvCache::new(context, &model.swa));
+        if let (Some(k), Some(v)) = (&k_cache_q8, &v_cache_q8) {
+            eprintln!(
+                "kllm inkling: Q8 KV with bounded sliding windows, {:.2} GiB for context {context}",
+                (k.bytes() + v.bytes()) as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+        }
         Ok(Self {
             model,
             context,
             k_cache: vec![0.0; kv],
             v_cache: vec![0.0; kv],
+            k_cache_q8,
+            v_cache_q8,
             conv: vec![0.0; N_SLOT * HIST * CONV_CH],
             pos: 0,
             scratch: Scratch::new(),
@@ -530,21 +607,38 @@ impl InklingSession {
         let bias = self
             .model
             .f32(&format!("blk.{phys}.attn_rel_bias.weight"))?;
-        attend(
-            &self.scratch.q,
-            &self.scratch.k,
-            &self.scratch.v,
-            &self.scratch.r,
-            &sinks,
-            bias,
-            &mut self.k_cache,
-            &mut self.v_cache,
-            slot,
-            self.pos,
-            self.context,
-            swa,
-            &mut self.scratch.gate,
-        );
+        if let (Some(k_cache), Some(v_cache)) = (&mut self.k_cache_q8, &mut self.v_cache_q8) {
+            attend_q8(
+                &self.scratch.q,
+                &self.scratch.k,
+                &self.scratch.v,
+                &self.scratch.r,
+                &sinks,
+                bias,
+                k_cache,
+                v_cache,
+                slot,
+                self.pos,
+                swa,
+                &mut self.scratch.gate,
+            );
+        } else {
+            attend(
+                &self.scratch.q,
+                &self.scratch.k,
+                &self.scratch.v,
+                &self.scratch.r,
+                &sinks,
+                bias,
+                &mut self.k_cache,
+                &mut self.v_cache,
+                slot,
+                self.pos,
+                self.context,
+                swa,
+                &mut self.scratch.gate,
+            );
+        }
 
         matvec(
             &self.model,
@@ -821,6 +915,7 @@ struct MatvecProfile {
     q4: AtomicU64,
     q6: AtomicU64,
     other: AtomicU64,
+    attn: AtomicU64,
     calls: AtomicU64,
 }
 
@@ -832,6 +927,7 @@ static MATVEC_PROFILE: MatvecProfile = MatvecProfile {
     q4: AtomicU64::new(0),
     q6: AtomicU64::new(0),
     other: AtomicU64::new(0),
+    attn: AtomicU64::new(0),
     calls: AtomicU64::new(0),
 };
 
@@ -887,13 +983,14 @@ fn dump_profile() {
     }
     let ms = |n: u64| n as f64 / 1.0e6;
     eprintln!(
-        "profile calls {} q2 {:.1} ms q3 {:.1} ms q4 {:.1} ms q6 {:.1} ms other {:.1} ms",
+        "profile calls {} q2 {:.1} ms q3 {:.1} ms q4 {:.1} ms q6 {:.1} ms other {:.1} ms attn {:.1} ms",
         MATVEC_PROFILE.calls.load(Ordering::Relaxed),
         ms(MATVEC_PROFILE.q2.load(Ordering::Relaxed)),
         ms(MATVEC_PROFILE.q3.load(Ordering::Relaxed)),
         ms(MATVEC_PROFILE.q4.load(Ordering::Relaxed)),
         ms(MATVEC_PROFILE.q6.load(Ordering::Relaxed)),
         ms(MATVEC_PROFILE.other.load(Ordering::Relaxed)),
+        ms(MATVEC_PROFILE.attn.load(Ordering::Relaxed)),
     );
     if let Some(shapes) = SHAPE_PROFILE.get() {
         let mut rows: Vec<_> = shapes
@@ -1014,6 +1111,386 @@ fn attend(
     swa: bool,
     out: &mut [f32],
 ) {
+    let started = profiling().then(Instant::now);
+    // One head's history is a contiguous run. Decode reads every live key
+    // and writes one token, so the cache is head-major rather than token-major.
+    for kv in 0..N_KV {
+        let at = ((slot * N_KV + kv) * context + pos) * HEAD_DIM;
+        let src = kv * HEAD_DIM;
+        k_cache[at..at + HEAD_DIM].copy_from_slice(&k_new[src..src + HEAD_DIM]);
+        v_cache[at..at + HEAD_DIM].copy_from_slice(&v_new[src..src + HEAD_DIM]);
+    }
+    out.fill(0.0);
+    // Sliding layers only score the last SWA positions. Positions before that
+    // used to become -inf and drop out of softmax; skipping them is the same
+    // sum. The current position is always inside the window.
+    let start = if swa { pos.saturating_sub(SWA - 1) } else { 0 };
+    let span = pos - start + 1;
+    // A short window is cheaper on one core than a pool wakeup. Forty-eight
+    // of those wakeups per token was visible at context 512.
+    let parallel = span >= 256 && crate::pool::global().threads() > 1;
+    let workers = if parallel {
+        crate::pool::global().threads()
+    } else {
+        1
+    };
+    let mut scores = vec![0.0f32; workers * (span + 1)];
+    let stride = span + 1;
+    let q_ptr = q.as_ptr() as usize;
+    let r_ptr = r.as_ptr() as usize;
+    let sink_ptr = sinks.as_ptr() as usize;
+    let bias_ptr = rel_bias.as_ptr() as usize;
+    let bias_len = rel_bias.len();
+    let k_ptr = k_cache.as_ptr() as usize;
+    let v_ptr = v_cache.as_ptr() as usize;
+    let out_ptr = out.as_mut_ptr() as usize;
+    let scores_ptr = scores.as_mut_ptr() as usize;
+    if parallel {
+        crate::pool::global().for_each_on(N_HEAD, move |worker, h| unsafe {
+            attend_head(
+                q_ptr, r_ptr, sink_ptr, bias_ptr, bias_len, k_ptr, v_ptr, out_ptr, scores_ptr, h,
+                worker, slot, pos, start, span, stride, context,
+            );
+        });
+    } else {
+        for h in 0..N_HEAD {
+            unsafe {
+                attend_head(
+                    q_ptr, r_ptr, sink_ptr, bias_ptr, bias_len, k_ptr, v_ptr, out_ptr, scores_ptr,
+                    h, 0, slot, pos, start, span, stride, context,
+                );
+            }
+        }
+    }
+    if let Some(started) = started {
+        MATVEC_PROFILE
+            .attn
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_q8(
+    q: &[f32],
+    k_new: &[f32],
+    v_new: &[f32],
+    r: &[f32],
+    sinks: &[f32],
+    rel_bias: &[f32],
+    k_cache: &mut Q8KvCache,
+    v_cache: &mut Q8KvCache,
+    slot: usize,
+    pos: usize,
+    swa: bool,
+    out: &mut [f32],
+) {
+    let started = profiling().then(Instant::now);
+    k_cache.store(slot, pos, k_new);
+    v_cache.store(slot, pos, v_new);
+    out.fill(0.0);
+    let start = if swa { pos.saturating_sub(SWA - 1) } else { 0 };
+    let span = pos - start + 1;
+    let workers = crate::pool::global().threads().max(1);
+    let mut scores = vec![0.0f32; workers * (span + 1)];
+    let stride = span + 1;
+    let q_ptr = q.as_ptr() as usize;
+    let r_ptr = r.as_ptr() as usize;
+    let sink_ptr = sinks.as_ptr() as usize;
+    let bias_ptr = rel_bias.as_ptr() as usize;
+    let bias_len = rel_bias.len();
+    let k_ptr = k_cache.data.as_ptr() as usize;
+    let ks_ptr = k_cache.scales.as_ptr() as usize;
+    let v_ptr = v_cache.data.as_ptr() as usize;
+    let vs_ptr = v_cache.scales.as_ptr() as usize;
+    let offset = k_cache.slot_offsets[slot];
+    let cap = k_cache.slot_caps[slot];
+    let out_ptr = out.as_mut_ptr() as usize;
+    let scores_ptr = scores.as_mut_ptr() as usize;
+    crate::pool::global().for_each_on(N_HEAD, move |worker, h| unsafe {
+        attend_q8_head(
+            q_ptr, r_ptr, sink_ptr, bias_ptr, bias_len, k_ptr, ks_ptr, v_ptr, vs_ptr, out_ptr,
+            scores_ptr, h, worker, pos, start, span, stride, offset, cap,
+        );
+    });
+    if let Some(started) = started {
+        MATVEC_PROFILE
+            .attn
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn attend_q8_head(
+    q_ptr: usize,
+    r_ptr: usize,
+    sink_ptr: usize,
+    bias_ptr: usize,
+    bias_len: usize,
+    k_ptr: usize,
+    ks_ptr: usize,
+    v_ptr: usize,
+    vs_ptr: usize,
+    out_ptr: usize,
+    scores_ptr: usize,
+    h: usize,
+    worker: usize,
+    pos: usize,
+    start: usize,
+    span: usize,
+    stride: usize,
+    offset: usize,
+    cap: usize,
+) {
+    let qh = std::slice::from_raw_parts((q_ptr as *const f32).add(h * HEAD_DIM), HEAD_DIM);
+    let rh = std::slice::from_raw_parts((r_ptr as *const f32).add(h * N_REL), N_REL);
+    let sinks = std::slice::from_raw_parts(sink_ptr as *const f32, N_HEAD);
+    let rel_bias = std::slice::from_raw_parts(bias_ptr as *const f32, bias_len);
+    let dest = std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(h * HEAD_DIM), HEAD_DIM);
+    let scores =
+        std::slice::from_raw_parts_mut((scores_ptr as *mut f32).add(worker * stride), stride);
+    let kv_head = h / GROUP;
+    let sink = sinks[h];
+    let attn_scale = 1.0 / (HEAD_DIM as f32).sqrt();
+    for (i, j) in (start..=pos).enumerate() {
+        let vector = offset + kv_head * cap + j % cap;
+        let at = vector * HEAD_DIM;
+        let scale = *(ks_ptr as *const f32).add(vector);
+        let dot_qk = if avx_f32_ready() {
+            dot128_q8_avx(qh.as_ptr(), (k_ptr as *const i8).add(at), scale)
+        } else {
+            let key = std::slice::from_raw_parts((k_ptr as *const i8).add(at), HEAD_DIM);
+            qh.iter()
+                .zip(key)
+                .map(|(&a, &b)| a * b as f32 * scale)
+                .sum()
+        };
+        let bias = relative_bias(rh, rel_bias, pos - j) - sink;
+        scores[i] = dot_qk * attn_scale + bias;
+    }
+    scores[span] = 0.0;
+    softmax(&mut scores[..=span]);
+    for (i, j) in (start..=pos).enumerate() {
+        let weight = scores[i];
+        if weight == 0.0 {
+            continue;
+        }
+        let vector = offset + kv_head * cap + j % cap;
+        let at = vector * HEAD_DIM;
+        let scale = *(vs_ptr as *const f32).add(vector);
+        if avx_f32_ready() {
+            axpy128_q8_avx(
+                dest.as_mut_ptr(),
+                (v_ptr as *const i8).add(at),
+                weight * scale,
+            );
+        } else {
+            let value = std::slice::from_raw_parts((v_ptr as *const i8).add(at), HEAD_DIM);
+            for (d, &v) in dest.iter_mut().zip(value) {
+                *d += weight * scale * v as f32;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn dot128_q8_avx(a: *const f32, b: *const i8, scale: f32) -> f32 {
+    use std::arch::x86_64::*;
+    let scale = _mm256_set1_ps(scale);
+    let mut acc0 = _mm256_setzero_pd();
+    let mut acc1 = _mm256_setzero_pd();
+    let mut i = 0;
+    while i < HEAD_DIM {
+        let packed = _mm_loadl_epi64(b.add(i).cast::<__m128i>());
+        let ints = _mm256_cvtepi8_epi32(packed);
+        let values = _mm256_mul_ps(_mm256_cvtepi32_ps(ints), scale);
+        let prod = _mm256_mul_ps(_mm256_loadu_ps(a.add(i)), values);
+        acc0 = _mm256_add_pd(acc0, _mm256_cvtps_pd(_mm256_castps256_ps128(prod)));
+        acc1 = _mm256_add_pd(acc1, _mm256_cvtps_pd(_mm256_extractf128_ps(prod, 1)));
+        i += 8;
+    }
+    let acc = _mm256_add_pd(acc0, acc1);
+    let s = _mm_add_pd(_mm256_castpd256_pd128(acc), _mm256_extractf128_pd(acc, 1));
+    let s = _mm_hadd_pd(s, s);
+    _mm_cvtsd_f64(s) as f32
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn dot128_q8_avx(_a: *const f32, _b: *const i8, _scale: f32) -> f32 {
+    0.0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn axpy128_q8_avx(y: *mut f32, x: *const i8, scale: f32) {
+    use std::arch::x86_64::*;
+    let scale = _mm256_set1_ps(scale);
+    let mut i = 0;
+    while i < HEAD_DIM {
+        let packed = _mm_loadl_epi64(x.add(i).cast::<__m128i>());
+        let ints = _mm256_cvtepi8_epi32(packed);
+        let values = _mm256_mul_ps(_mm256_cvtepi32_ps(ints), scale);
+        let acc = _mm256_add_ps(_mm256_loadu_ps(y.add(i)), values);
+        _mm256_storeu_ps(y.add(i), acc);
+        i += 8;
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn axpy128_q8_avx(_y: *mut f32, _x: *const i8, _scale: f32) {}
+
+/// Score one query head and mix its values. `worker` owns `scores` row
+/// `worker`, and no other worker writes that row or this head's output.
+#[allow(clippy::too_many_arguments)]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn attend_head(
+    q_ptr: usize,
+    r_ptr: usize,
+    sink_ptr: usize,
+    bias_ptr: usize,
+    bias_len: usize,
+    k_ptr: usize,
+    v_ptr: usize,
+    out_ptr: usize,
+    scores_ptr: usize,
+    h: usize,
+    worker: usize,
+    slot: usize,
+    pos: usize,
+    start: usize,
+    span: usize,
+    stride: usize,
+    context: usize,
+) {
+    let qh = std::slice::from_raw_parts((q_ptr as *const f32).add(h * HEAD_DIM), HEAD_DIM);
+    let rh = std::slice::from_raw_parts((r_ptr as *const f32).add(h * N_REL), N_REL);
+    let sinks = std::slice::from_raw_parts(sink_ptr as *const f32, N_HEAD);
+    let rel_bias = std::slice::from_raw_parts(bias_ptr as *const f32, bias_len);
+    let k_cache =
+        std::slice::from_raw_parts(k_ptr as *const f32, (slot + 1) * N_KV * context * HEAD_DIM);
+    let v_cache =
+        std::slice::from_raw_parts(v_ptr as *const f32, (slot + 1) * N_KV * context * HEAD_DIM);
+    let dest = std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(h * HEAD_DIM), HEAD_DIM);
+    let scores =
+        std::slice::from_raw_parts_mut((scores_ptr as *mut f32).add(worker * stride), stride);
+    let kv_head = h / GROUP;
+    let sink = sinks[h];
+    let attn_scale = 1.0 / (HEAD_DIM as f32).sqrt();
+    let avx = avx_f32_ready();
+    for (i, j) in (start..=pos).enumerate() {
+        let distance = pos - j;
+        let k_at = ((slot * N_KV + kv_head) * context + j) * HEAD_DIM;
+        let dot_qk = if avx {
+            dot128_avx(qh.as_ptr(), k_cache.as_ptr().add(k_at))
+        } else {
+            dot(qh, &k_cache[k_at..k_at + HEAD_DIM])
+        };
+        let bias = relative_bias(rh, rel_bias, distance) - sink;
+        scores[i] = dot_qk * attn_scale + bias;
+    }
+    // The per-query sink was subtracted from every real logit. A zero extra
+    // logit is the sink key, and it contributes no value.
+    scores[span] = 0.0;
+    softmax(&mut scores[..=span]);
+    for (i, j) in (start..=pos).enumerate() {
+        let weight = scores[i];
+        if weight == 0.0 {
+            continue;
+        }
+        let v_at = ((slot * N_KV + kv_head) * context + j) * HEAD_DIM;
+        if avx {
+            axpy128(dest.as_mut_ptr(), v_cache.as_ptr().add(v_at), weight);
+        } else {
+            let value = &v_cache[v_at..v_at + HEAD_DIM];
+            for (d, v) in dest.iter_mut().zip(value) {
+                *d += weight * v;
+            }
+        }
+    }
+}
+
+fn avx_f32_ready() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn dot128_avx(a: *const f32, b: *const f32) -> f32 {
+    use std::arch::x86_64::*;
+    // Products stay f32, so each lane matches the scalar multiply. The sum is
+    // f64: four f32 accumulators were enough to cross a 0.17 logit tie.
+    let mut acc0 = _mm256_setzero_pd();
+    let mut acc1 = _mm256_setzero_pd();
+    let mut i = 0;
+    while i < HEAD_DIM {
+        let prod = _mm256_mul_ps(_mm256_loadu_ps(a.add(i)), _mm256_loadu_ps(b.add(i)));
+        let lo = _mm256_cvtps_pd(_mm256_castps256_ps128(prod));
+        let hi = _mm256_cvtps_pd(_mm256_extractf128_ps(prod, 1));
+        acc0 = _mm256_add_pd(acc0, lo);
+        acc1 = _mm256_add_pd(acc1, hi);
+        i += 8;
+    }
+    let acc = _mm256_add_pd(acc0, acc1);
+    let lo = _mm256_castpd256_pd128(acc);
+    let hi = _mm256_extractf128_pd(acc, 1);
+    let s = _mm_add_pd(lo, hi);
+    let s = _mm_hadd_pd(s, s);
+    _mm_cvtsd_f64(s) as f32
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn dot128_avx(_a: *const f32, _b: *const f32) -> f32 {
+    0.0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn axpy128(y: *mut f32, x: *const f32, weight: f32) {
+    use std::arch::x86_64::*;
+    let scale = _mm256_set1_ps(weight);
+    let mut i = 0;
+    while i < HEAD_DIM {
+        let prod = _mm256_mul_ps(scale, _mm256_loadu_ps(x.add(i)));
+        let acc = _mm256_add_ps(prod, _mm256_loadu_ps(y.add(i)));
+        _mm256_storeu_ps(y.add(i), acc);
+        i += 8;
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn axpy128(_y: *mut f32, _x: *const f32, _weight: f32) {}
+
+/// Token-major scalar attention. Tests use it as the reference the vector
+/// path has to match. A sliding position outside the window is -inf and does
+/// not change the softmax denominator.
+#[cfg(test)]
+fn attend_scalar(
+    q: &[f32],
+    k_new: &[f32],
+    v_new: &[f32],
+    r: &[f32],
+    sinks: &[f32],
+    rel_bias: &[f32],
+    k_cache: &mut [f32],
+    v_cache: &mut [f32],
+    slot: usize,
+    pos: usize,
+    context: usize,
+    swa: bool,
+    out: &mut [f32],
+) {
     let base = (slot * context + pos) * KV_CH;
     k_cache[base..base + KV_CH].copy_from_slice(k_new);
     v_cache[base..base + KV_CH].copy_from_slice(v_new);
@@ -1036,8 +1513,6 @@ fn attend(
             let bias = relative_bias(rh, rel_bias, distance) - sink;
             *score = dot_qk * attn_scale + bias;
         }
-        // The per-query sink was subtracted from every real logit. A zero
-        // extra logit is the sink key, and it contributes no value.
         scores[pos + 1] = 0.0;
         softmax(&mut scores[..=pos + 1]);
         let dest = &mut out[h * HEAD_DIM..(h + 1) * HEAD_DIM];
@@ -1360,5 +1835,191 @@ mod tests {
         // state with a larger first coordinate. The mix is finite and not a copy.
         assert!(mixed.iter().all(|v| v.is_finite()));
         assert!(mixed[0] > 0.0);
+    }
+
+    #[test]
+    fn attend_matches_scalar_reference() {
+        let mut seed = 0x1234_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let bits = (seed >> 40) as u32;
+            (bits as f32 / 4096.0) - 4.0
+        };
+        let bias_len = REL_EXTENT * N_REL;
+        let rel_bias: Vec<f32> = (0..bias_len).map(|_| next() * 0.01).collect();
+        for (context, steps, swa) in [
+            (48usize, 40usize, false),
+            (1280, 1100, true),
+            (1280, 1100, false),
+        ] {
+            let cache = N_KV * context * HEAD_DIM;
+            let mut k_fast = vec![0.0f32; cache];
+            let mut v_fast = vec![0.0f32; cache];
+            let mut k_slow = vec![0.0f32; cache];
+            let mut v_slow = vec![0.0f32; cache];
+            let mut out_fast = vec![0.0f32; N_HEAD * HEAD_DIM];
+            let mut out_slow = vec![0.0f32; N_HEAD * HEAD_DIM];
+            for pos in 0..steps {
+                let q: Vec<f32> = (0..N_HEAD * HEAD_DIM).map(|_| next()).collect();
+                let k: Vec<f32> = (0..N_KV * HEAD_DIM).map(|_| next()).collect();
+                let v: Vec<f32> = (0..N_KV * HEAD_DIM).map(|_| next()).collect();
+                let r: Vec<f32> = (0..N_HEAD * N_REL).map(|_| next() * 0.1).collect();
+                let sinks: Vec<f32> = (0..N_HEAD).map(|_| next() * 0.05).collect();
+                attend(
+                    &q,
+                    &k,
+                    &v,
+                    &r,
+                    &sinks,
+                    &rel_bias,
+                    &mut k_fast,
+                    &mut v_fast,
+                    0,
+                    pos,
+                    context,
+                    swa,
+                    &mut out_fast,
+                );
+                attend_scalar(
+                    &q,
+                    &k,
+                    &v,
+                    &r,
+                    &sinks,
+                    &rel_bias,
+                    &mut k_slow,
+                    &mut v_slow,
+                    0,
+                    pos,
+                    context,
+                    swa,
+                    &mut out_slow,
+                );
+                for (i, (a, b)) in out_fast.iter().zip(&out_slow).enumerate() {
+                    let tol = 1e-4 * a.abs().max(b.abs()).max(1e-3);
+                    assert!(
+                        (a - b).abs() <= tol,
+                        "swa {swa} pos {pos} dim {i}: {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attend_long_window_is_faster_than_scalar() {
+        if !avx_f32_ready() {
+            return;
+        }
+        let context = 4096;
+        let pos = 4095;
+        let cache = N_KV * context * HEAD_DIM;
+        let mut k_fast = vec![0.0f32; cache];
+        let mut v_fast = vec![0.0f32; cache];
+        let mut k_slow = vec![0.0f32; cache];
+        let mut v_slow = vec![0.0f32; cache];
+        let q = vec![0.02f32; N_HEAD * HEAD_DIM];
+        let k = vec![0.02f32; N_KV * HEAD_DIM];
+        let v = vec![0.02f32; N_KV * HEAD_DIM];
+        let r = vec![0.01f32; N_HEAD * N_REL];
+        let sinks = vec![0.0f32; N_HEAD];
+        let rel_bias = vec![0.0f32; REL_EXTENT * N_REL];
+        let mut out = vec![0.0f32; N_HEAD * HEAD_DIM];
+        let mut bench = |swa: bool| {
+            attend(
+                &q,
+                &k,
+                &v,
+                &r,
+                &sinks,
+                &rel_bias,
+                &mut k_fast,
+                &mut v_fast,
+                0,
+                pos,
+                context,
+                swa,
+                &mut out,
+            );
+            let t = std::time::Instant::now();
+            for _ in 0..4 {
+                attend(
+                    &q,
+                    &k,
+                    &v,
+                    &r,
+                    &sinks,
+                    &rel_bias,
+                    &mut k_fast,
+                    &mut v_fast,
+                    0,
+                    pos,
+                    context,
+                    swa,
+                    &mut out,
+                );
+            }
+            let fast = t.elapsed().as_secs_f64() / 4.0;
+            attend_scalar(
+                &q,
+                &k,
+                &v,
+                &r,
+                &sinks,
+                &rel_bias,
+                &mut k_slow,
+                &mut v_slow,
+                0,
+                pos,
+                context,
+                swa,
+                &mut out,
+            );
+            let t = std::time::Instant::now();
+            for _ in 0..2 {
+                attend_scalar(
+                    &q,
+                    &k,
+                    &v,
+                    &r,
+                    &sinks,
+                    &rel_bias,
+                    &mut k_slow,
+                    &mut v_slow,
+                    0,
+                    pos,
+                    context,
+                    swa,
+                    &mut out,
+                );
+            }
+            let slow = t.elapsed().as_secs_f64() / 2.0;
+            eprintln!(
+                "attend swa={swa} pos={pos} fast {:.2} ms scalar {:.2} ms",
+                fast * 1e3,
+                slow * 1e3
+            );
+            assert!(fast < slow, "swa {swa}: fast {fast} scalar {slow}");
+        };
+        bench(true);
+        bench(false);
+    }
+
+    #[test]
+    fn q8_cache_bounds_sliding_slots_and_keeps_global_slots() {
+        let mut pattern = [true; N_PHYS];
+        pattern[0] = false;
+        let context = 2048;
+        let mut cache = Q8KvCache::new(context, &pattern);
+        assert_eq!(cache.slot_caps[0], context);
+        assert_eq!(cache.slot_caps[1], SWA);
+
+        let first = vec![0.25f32; KV_CH];
+        let replacement = vec![-0.5f32; KV_CH];
+        cache.store(1, 0, &first);
+        cache.store(1, SWA, &replacement);
+        let vector = cache.vector(1, 0, SWA);
+        let restored = cache.data[vector * HEAD_DIM] as f32 * cache.scales[vector];
+        assert!((restored + 0.5).abs() < 0.01);
     }
 }

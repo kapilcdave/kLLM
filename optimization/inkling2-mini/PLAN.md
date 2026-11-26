@@ -27,7 +27,39 @@ The Q2_K secondary quant is 10.1 GiB. llama.cpp reaches 7.15 tok/s and kLLM
 
 ## Current target
 
-Profile attribution puts Q2_K 2304x2304 experts at about 11.6 GB/s and the
-Q3_K attention products at 5.7--5.8 GB/s. Register scale decoding, fused
-expert-up dispatch, Q3_K x8 packing and extra Q2_K accumulators have all been
-rejected; see `ledger.jsonl`. Keep expert repacking off.
+Profile attribution put Q2_K 2304x2304 experts at about 11.6 GB/s and the
+Q3_K attention products at 5.7--5.8 GB/s. Register scale decoding alone, fused
+expert-up dispatch, Q3_K x8 packing, extra Q2_K accumulators, and a short
+Q2/Q3 prefetch have all been rejected; see `ledger.jsonl`. Keep expert
+repacking off.
+
+The multi-row Q2_K kernel is accepted. Six quiet samples, powersave, four
+threads, old binary on both sides: midmeans 5.290, then 6.305, then 5.465
+tok/s. Every candidate sample beat every control sample. All 32 greedy tokens
+match llama.cpp. The same window's single llama.cpp pass started at load 2.04
+and ran at 4.66 tok/s, so it does not replace the earlier interleaved 7.15.
+The Q3_K gemv is accepted. A loaded profile measured 16.36 GB/s on
+2304x3072 and 15.69 GB/s on 1024x2304, up from about 5 GB/s. Six interleaved
+samples with llama.cpp b12617 (extra buffer on, four threads, powersave, load
+2.6 rising to 10) scored kLLM 5.080, 5.160, 5.260, 4.990, 4.980, 5.060
+(midmean 5.07) against llama.cpp 3.320, 1.440, 2.730, 3.030, 3.360, 3.290
+(midmean 3.16). All 32 greedy tokens matched on every sample. This does not
+replace the quiet interleaved llama.cpp figure of 7.15 tok/s. A four-row Q4_0
+kernel and a prefetched Q4_0 row loop were slower than `q4_0_n` and were not
+kept. Head-major windowed attention is in. At context 4096 with a 2048-token
+prompt it does not beat llama.cpp on prefill (4.67 vs 4.85 tok/s) and is
+slightly ahead on the following 16 decode tokens (4.41 vs 4.02).
+
+## 128K bounded Q8 KV candidate (2026-11-25)
+
+For contexts above 8192, retain all 131072 positions only for the eight
+global attention visits and use 1024-token rings for the 40 sliding visits.
+Store each 128-value K/V head with a symmetric i8 scale. The resulting 128K
+allocation is 2.14 GiB; the former f32 layout would require about 48 GiB.
+
+At context 512 the Q8 path matched all 32 greedy Q2_K tokens from the f32
+control. Control/Q8/control decode midmedians were 5.03/5.70/5.59 tok/s after
+discarding the first cold control. Accept for memory capacity; do not claim a
+speed gain because the final +2% is within noise. A 128K allocation plus
+five-token prompt and one-token decode completed at 5.64 tok/s. Full 128K
+prefill, retrieval and soak remain unverified.
