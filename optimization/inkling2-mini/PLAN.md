@@ -63,3 +63,22 @@ discarding the first cold control. Accept for memory capacity; do not claim a
 speed gain because the final +2% is within noise. A 128K allocation plus
 five-token prompt and one-token decode completed at 5.64 tok/s. Full 128K
 prefill, retrieval and soak remain unverified.
+
+## 1M mixed Q8/LM2 KV candidate (2026-11-26)
+
+The runner now accepts the model's native 1,048,576-token limit. Contexts
+through 131072 retain the qualified bounded-Q8 path. Larger contexts use Q8
+1024-token rings for every visit's recent window and two-bit Lloyd-Max codes
+for the eight global visits' far history. A deterministic orthonormal signed
+Hadamard transform spreads outliers before quantization; keys carry one f16
+RMS scale per head/token and unit-RMS values are scale-free.
+Set `KLLM_INKLING_LM2_KV=1` for shorter A/B runs; a prompt longer than 1024
+tokens is required to exercise the compressed far history.
+
+The calculated 1M KV allocation is 4.222 GiB, down from about 16.5 GiB for
+bounded Q8. Twelve focused Inkling library tests pass, including transform
+orthogonality/inversion, global-only full-history allocation, Q2 packing, and
+Q8 ring replacement. This is a capacity candidate only: the full allocation,
+model continuation, perplexity, long-range retrieval, soak, and speed gates
+have not run on the Dell. Do not update `best-config.json` or publish a 1M
+speed/quality claim until those gates pass.

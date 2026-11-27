@@ -142,3 +142,21 @@ lead over the warm trailing control is inside noise, so this is a memory win,
 not a claimed speed win. A full 128K prefill, retrieval needle and soak have
 not been run; the current runner is token-id input only and is not wired into
 the OpenAI-compatible server.
+
+## 1M context candidate
+
+The runner accepts Inkling 2 Mini's native 1,048,576-token limit. Contexts
+above 131072 switch the eight global visits' far history to two-bit
+Lloyd-Max K/V after an orthonormal signed Hadamard rotation. Keys retain one
+f16 RMS scale per head/token, values use the model's unit-RMS normalization,
+and all 48 visits keep a Q8 1024-token recent ring. The calculated full 1M KV
+allocation is 4.222 GiB; bounded Q8 would need about 16.5 GiB.
+Set `KLLM_INKLING_LM2_KV=1` to exercise this cache at a shorter context;
+prompts must exceed 1024 tokens before any positions enter the compressed far
+history.
+
+This path currently passes focused transform, packing, and cache-layout unit
+tests. A full 1M allocation, prefill, retrieval needle, soak, and model-quality
+comparison have not been run on the reference Dell, and the packed far-cache
+attention is still scalar. Treat it as an unqualified capacity candidate, not
+as a published 1M speed or quality result.

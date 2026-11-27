@@ -18,7 +18,7 @@ use std::time::Instant;
 use crate::backend::{Backend, Matrix};
 use crate::cpu::CpuBackend;
 use crate::gguf::{GgufFile, GgufInfo, Value};
-use crate::quant::{GgmlType, dequantize_row};
+use crate::quant::{dequantize_row, f16_to_f32, f32_to_f16, GgmlType};
 
 const N_EMBD: usize = 2304;
 const N_FF: usize = 1152;
@@ -56,6 +56,10 @@ const CONV_CH: usize = 2 * (HEAD_DIM * N_KV) + 2 * N_EMBD;
 const KV_CH: usize = HEAD_DIM * N_KV;
 const ATTN_Q: usize = HEAD_DIM * N_HEAD;
 const GROUP: usize = N_HEAD / N_KV;
+const MAX_CONTEXT: usize = 1_048_576;
+const Q2_START_CONTEXT: usize = 131_073;
+const Q2_BYTES: usize = HEAD_DIM / 4;
+const LM2: [f32; 4] = [-1.510_4, -0.452_8, 0.452_8, 1.510_4];
 
 pub struct InklingModel {
     file: GgufFile,
@@ -100,11 +104,84 @@ pub struct InklingSession {
     /// are ring buffers; global slots retain the complete context.
     k_cache_q8: Option<Q8KvCache>,
     v_cache_q8: Option<Q8KvCache>,
+    /// Million-token contexts keep a Q8 recent ring and compress the eight
+    /// global visits' full history to two bits per rotated coordinate.
+    k_cache_q2: Option<Q2KvCache>,
+    v_cache_q2: Option<Q2KvCache>,
     /// `[slot][time][channel]`. Time 0 is the oldest sample.
     conv: Vec<f32>,
     pos: usize,
     scratch: Scratch,
     logits: Vec<f32>,
+}
+
+struct Q2KvCache {
+    data: Vec<u8>,
+    /// Keys need one RMS scale per vector. Values are unit-RMS by construction.
+    scales: Option<Vec<u16>>,
+    slot_offsets: [usize; N_SLOT],
+    slot_caps: [usize; N_SLOT],
+    recent: Q8KvCache,
+}
+
+impl Q2KvCache {
+    fn new(context: usize, pattern: &[bool; N_PHYS], scaled: bool) -> Self {
+        let mut slot_offsets = [0usize; N_SLOT];
+        let mut slot_caps = [0usize; N_SLOT];
+        let mut vectors = 0usize;
+        for slot in 0..N_SLOT {
+            let phys = if slot < N_PHYS {
+                slot
+            } else {
+                CORE_START + (slot - N_PHYS) % CORE_LEN
+            };
+            slot_offsets[slot] = vectors;
+            if !pattern[phys] {
+                slot_caps[slot] = context;
+                vectors += N_KV * context;
+            }
+        }
+        let recent_pattern = [true; N_PHYS];
+        Self {
+            data: vec![0; vectors * Q2_BYTES],
+            scales: scaled.then(|| vec![f32_to_f16(1.0); vectors]),
+            slot_offsets,
+            slot_caps,
+            recent: Q8KvCache::new(context.min(SWA), &recent_pattern),
+        }
+    }
+
+    fn vector(&self, slot: usize, head: usize, pos: usize) -> usize {
+        self.slot_offsets[slot] + head * self.slot_caps[slot] + pos
+    }
+
+    fn store(&mut self, slot: usize, pos: usize, values: &[f32], swa: bool) {
+        self.recent.store(slot, pos, values);
+        if swa {
+            return;
+        }
+        let mut rotated = [0.0f32; HEAD_DIM];
+        for head in 0..N_KV {
+            rotated.copy_from_slice(&values[head * HEAD_DIM..(head + 1) * HEAD_DIM]);
+            srht_forward(&mut rotated);
+            let scale = if self.scales.is_some() {
+                let square_sum: f32 = rotated.iter().map(|x| x * x).sum();
+                (square_sum / HEAD_DIM as f32).sqrt().max(f32::MIN_POSITIVE)
+            } else {
+                1.0
+            };
+            let vector = self.vector(slot, head, pos);
+            if let Some(scales) = &mut self.scales {
+                scales[vector] = f32_to_f16(scale);
+            }
+            let at = vector * Q2_BYTES;
+            pack_lm2(&rotated, scale, &mut self.data[at..at + Q2_BYTES]);
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.data.len() + self.scales.as_ref().map_or(0, |x| x.len() * 2) + self.recent.bytes()
+    }
 }
 
 struct Q8KvCache {
@@ -323,21 +400,32 @@ impl InklingModel {
 
 impl InklingSession {
     pub fn new(model: InklingModel, context: usize) -> Result<Self, String> {
-        if !(1..=131_072).contains(&context) {
-            return Err("inkling context for this runner must be 1..=131072".into());
+        if !(1..=MAX_CONTEXT).contains(&context) {
+            return Err(format!(
+                "inkling context for this runner must be 1..={MAX_CONTEXT}"
+            ));
         }
         let vocab = model.vocab_rows;
-        let long = context > 8192 || std::env::var_os("KLLM_INKLING_Q8_KV").is_some();
-        let kv = if long {
+        let q2 = context >= Q2_START_CONTEXT || std::env::var_os("KLLM_INKLING_LM2_KV").is_some();
+        let q8 = !q2 && (context > 8192 || std::env::var_os("KLLM_INKLING_Q8_KV").is_some());
+        let kv = if q8 || q2 {
             0
         } else {
             N_SLOT * context * N_KV * HEAD_DIM
         };
-        let k_cache_q8 = long.then(|| Q8KvCache::new(context, &model.swa));
-        let v_cache_q8 = long.then(|| Q8KvCache::new(context, &model.swa));
+        let k_cache_q8 = q8.then(|| Q8KvCache::new(context, &model.swa));
+        let v_cache_q8 = q8.then(|| Q8KvCache::new(context, &model.swa));
+        let k_cache_q2 = q2.then(|| Q2KvCache::new(context, &model.swa, true));
+        let v_cache_q2 = q2.then(|| Q2KvCache::new(context, &model.swa, false));
         if let (Some(k), Some(v)) = (&k_cache_q8, &v_cache_q8) {
             eprintln!(
                 "kllm inkling: Q8 KV with bounded sliding windows, {:.2} GiB for context {context}",
+                (k.bytes() + v.bytes()) as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+        }
+        if let (Some(k), Some(v)) = (&k_cache_q2, &v_cache_q2) {
+            eprintln!(
+                "kllm inkling: SRHT LM2 far KV plus Q8 recent windows, {:.2} GiB for context {context}",
                 (k.bytes() + v.bytes()) as f64 / (1024.0 * 1024.0 * 1024.0)
             );
         }
@@ -348,6 +436,8 @@ impl InklingSession {
             v_cache: vec![0.0; kv],
             k_cache_q8,
             v_cache_q8,
+            k_cache_q2,
+            v_cache_q2,
             conv: vec![0.0; N_SLOT * HIST * CONV_CH],
             pos: 0,
             scratch: Scratch::new(),
@@ -607,7 +697,23 @@ impl InklingSession {
         let bias = self
             .model
             .f32(&format!("blk.{phys}.attn_rel_bias.weight"))?;
-        if let (Some(k_cache), Some(v_cache)) = (&mut self.k_cache_q8, &mut self.v_cache_q8) {
+        if let (Some(k_cache), Some(v_cache)) = (&mut self.k_cache_q2, &mut self.v_cache_q2) {
+            attend_q2(
+                &self.scratch.q,
+                &self.scratch.k,
+                &self.scratch.v,
+                &self.scratch.r,
+                &sinks,
+                bias,
+                k_cache,
+                v_cache,
+                slot,
+                self.pos,
+                swa,
+                &mut self.scratch.gate,
+            );
+        } else if let (Some(k_cache), Some(v_cache)) = (&mut self.k_cache_q8, &mut self.v_cache_q8)
+        {
             attend_q8(
                 &self.scratch.q,
                 &self.scratch.k,
@@ -1211,6 +1317,224 @@ fn attend_q8(
             q_ptr, r_ptr, sink_ptr, bias_ptr, bias_len, k_ptr, ks_ptr, v_ptr, vs_ptr, out_ptr,
             scores_ptr, h, worker, pos, start, span, stride, offset, cap,
         );
+    });
+    if let Some(started) = started {
+        MATVEC_PROFILE
+            .attn
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+fn srht_sign(i: usize) -> f32 {
+    let mut z = (i as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    if (z ^ (z >> 31)) & 1 == 0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+fn hadamard_inplace(values: &mut [f32; HEAD_DIM]) {
+    let mut width = 1;
+    while width < HEAD_DIM {
+        for base in (0..HEAD_DIM).step_by(width * 2) {
+            for i in 0..width {
+                let a = values[base + i];
+                let b = values[base + width + i];
+                values[base + i] = a + b;
+                values[base + width + i] = a - b;
+            }
+        }
+        width *= 2;
+    }
+}
+
+fn srht_forward(values: &mut [f32; HEAD_DIM]) {
+    for (i, value) in values.iter_mut().enumerate() {
+        *value *= srht_sign(i);
+    }
+    hadamard_inplace(values);
+    let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+    for value in values {
+        *value *= scale;
+    }
+}
+
+fn srht_inverse(values: &mut [f32; HEAD_DIM]) {
+    hadamard_inplace(values);
+    let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+    for (i, value) in values.iter_mut().enumerate() {
+        *value *= scale * srht_sign(i);
+    }
+}
+
+fn lm2_code(value: f32) -> u8 {
+    let edge = (LM2[0] + LM2[1]).abs() * 0.5;
+    if value < -edge {
+        0
+    } else if value < 0.0 {
+        1
+    } else if value < edge {
+        2
+    } else {
+        3
+    }
+}
+
+fn pack_lm2(values: &[f32; HEAD_DIM], scale: f32, packed: &mut [u8]) {
+    for (i, byte) in packed.iter_mut().enumerate() {
+        let at = i * 4;
+        *byte = lm2_code(values[at] / scale)
+            | (lm2_code(values[at + 1] / scale) << 2)
+            | (lm2_code(values[at + 2] / scale) << 4)
+            | (lm2_code(values[at + 3] / scale) << 6);
+    }
+}
+
+fn dot_lm2(query: &[f32; HEAD_DIM], packed: &[u8], scale: f32) -> f32 {
+    let mut sum = 0.0f32;
+    for (i, &byte) in packed.iter().enumerate() {
+        let at = i * 4;
+        sum += query[at] * LM2[(byte & 3) as usize]
+            + query[at + 1] * LM2[((byte >> 2) & 3) as usize]
+            + query[at + 2] * LM2[((byte >> 4) & 3) as usize]
+            + query[at + 3] * LM2[(byte >> 6) as usize];
+    }
+    sum * scale
+}
+
+fn axpy_lm2(out: &mut [f32; HEAD_DIM], packed: &[u8], scale: f32) {
+    for (i, &byte) in packed.iter().enumerate() {
+        let at = i * 4;
+        out[at] += scale * LM2[(byte & 3) as usize];
+        out[at + 1] += scale * LM2[((byte >> 2) & 3) as usize];
+        out[at + 2] += scale * LM2[((byte >> 4) & 3) as usize];
+        out[at + 3] += scale * LM2[(byte >> 6) as usize];
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attend_q2(
+    q: &[f32],
+    k_new: &[f32],
+    v_new: &[f32],
+    r: &[f32],
+    sinks: &[f32],
+    rel_bias: &[f32],
+    k_cache: &mut Q2KvCache,
+    v_cache: &mut Q2KvCache,
+    slot: usize,
+    pos: usize,
+    swa: bool,
+    out: &mut [f32],
+) {
+    if swa {
+        attend_q8(
+            q,
+            k_new,
+            v_new,
+            r,
+            sinks,
+            rel_bias,
+            &mut k_cache.recent,
+            &mut v_cache.recent,
+            slot,
+            pos,
+            true,
+            out,
+        );
+        return;
+    }
+    let started = profiling().then(Instant::now);
+    k_cache.store(slot, pos, k_new, false);
+    v_cache.store(slot, pos, v_new, false);
+    out.fill(0.0);
+    let span = pos + 1;
+    let recent_start = span.saturating_sub(SWA);
+    let workers = crate::pool::global().threads().max(1);
+    let mut scores = vec![0.0f32; workers * (span + 1)];
+    let stride = span + 1;
+
+    let q_ptr = q.as_ptr() as usize;
+    let r_ptr = r.as_ptr() as usize;
+    let sink_ptr = sinks.as_ptr() as usize;
+    let bias_ptr = rel_bias.as_ptr() as usize;
+    let bias_len = rel_bias.len();
+    let kd_ptr = k_cache.data.as_ptr() as usize;
+    let ks_ptr = k_cache.scales.as_ref().unwrap().as_ptr() as usize;
+    let vd_ptr = v_cache.data.as_ptr() as usize;
+    let krd_ptr = k_cache.recent.data.as_ptr() as usize;
+    let krs_ptr = k_cache.recent.scales.as_ptr() as usize;
+    let vrd_ptr = v_cache.recent.data.as_ptr() as usize;
+    let vrs_ptr = v_cache.recent.scales.as_ptr() as usize;
+    let q2_offset = k_cache.slot_offsets[slot];
+    let q2_cap = k_cache.slot_caps[slot];
+    let recent_offset = k_cache.recent.slot_offsets[slot];
+    let recent_cap = k_cache.recent.slot_caps[slot];
+    let out_ptr = out.as_mut_ptr() as usize;
+    let scores_ptr = scores.as_mut_ptr() as usize;
+
+    crate::pool::global().for_each_on(N_HEAD, move |worker, h| unsafe {
+        let query = std::slice::from_raw_parts((q_ptr as *const f32).add(h * HEAD_DIM), HEAD_DIM);
+        let rh = std::slice::from_raw_parts((r_ptr as *const f32).add(h * N_REL), N_REL);
+        let rel_bias = std::slice::from_raw_parts(bias_ptr as *const f32, bias_len);
+        let sink = *((sink_ptr as *const f32).add(h));
+        let head_scores =
+            std::slice::from_raw_parts_mut((scores_ptr as *mut f32).add(worker * stride), stride);
+        let kv_head = h / GROUP;
+        let mut rotated_q = [0.0f32; HEAD_DIM];
+        rotated_q.copy_from_slice(query);
+        srht_forward(&mut rotated_q);
+        let attn_scale = 1.0 / (HEAD_DIM as f32).sqrt();
+
+        for j in 0..recent_start {
+            let vector = q2_offset + kv_head * q2_cap + j;
+            let packed =
+                std::slice::from_raw_parts((kd_ptr as *const u8).add(vector * Q2_BYTES), Q2_BYTES);
+            let scale = f16_to_f32(*((ks_ptr as *const u16).add(vector)));
+            head_scores[j] = dot_lm2(&rotated_q, packed, scale) * attn_scale - sink;
+        }
+        for j in recent_start..=pos {
+            let vector = recent_offset + kv_head * recent_cap + j % recent_cap;
+            let key =
+                std::slice::from_raw_parts((krd_ptr as *const i8).add(vector * HEAD_DIM), HEAD_DIM);
+            let scale = *((krs_ptr as *const f32).add(vector));
+            let dot: f32 = query.iter().zip(key).map(|(&a, &b)| a * b as f32).sum();
+            head_scores[j] = dot * scale * attn_scale + relative_bias(rh, rel_bias, pos - j) - sink;
+        }
+        head_scores[span] = 0.0;
+        softmax(&mut head_scores[..=span]);
+
+        let mut far = [0.0f32; HEAD_DIM];
+        for j in 0..recent_start {
+            let weight = head_scores[j];
+            if weight == 0.0 {
+                continue;
+            }
+            let vector = q2_offset + kv_head * q2_cap + j;
+            let packed =
+                std::slice::from_raw_parts((vd_ptr as *const u8).add(vector * Q2_BYTES), Q2_BYTES);
+            axpy_lm2(&mut far, packed, weight);
+        }
+        srht_inverse(&mut far);
+        let dest =
+            std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(h * HEAD_DIM), HEAD_DIM);
+        dest.copy_from_slice(&far);
+        for j in recent_start..=pos {
+            let weight = head_scores[j];
+            if weight == 0.0 {
+                continue;
+            }
+            let vector = recent_offset + kv_head * recent_cap + j % recent_cap;
+            let value =
+                std::slice::from_raw_parts((vrd_ptr as *const i8).add(vector * HEAD_DIM), HEAD_DIM);
+            let scale = weight * *((vrs_ptr as *const f32).add(vector));
+            for (d, &v) in dest.iter_mut().zip(value) {
+                *d += scale * v as f32;
+            }
+        }
     });
     if let Some(started) = started {
         MATVEC_PROFILE
@@ -2021,5 +2345,60 @@ mod tests {
         let vector = cache.vector(1, 0, SWA);
         let restored = cache.data[vector * HEAD_DIM] as f32 * cache.scales[vector];
         assert!((restored + 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn srht_is_orthonormal_and_invertible() {
+        let mut a = [0.0f32; HEAD_DIM];
+        let mut b = [0.0f32; HEAD_DIM];
+        for i in 0..HEAD_DIM {
+            a[i] = ((i * 17 + 3) % 29) as f32 / 7.0 - 2.0;
+            b[i] = ((i * 11 + 5) % 31) as f32 / 9.0 - 1.5;
+        }
+        let original = a;
+        let dot_before = dot(&a, &b);
+        srht_forward(&mut a);
+        srht_forward(&mut b);
+        let dot_after = dot(&a, &b);
+        assert!((dot_before - dot_after).abs() < 2e-4);
+        srht_inverse(&mut a);
+        for (got, want) in a.iter().zip(original) {
+            assert!((got - want).abs() < 2e-5, "{got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn q2_cache_only_grows_full_history_for_global_slots() {
+        let mut pattern = [true; N_PHYS];
+        pattern[0] = false;
+        let context = 2048;
+        let mut keys = Q2KvCache::new(context, &pattern, true);
+        let mut values = Q2KvCache::new(context, &pattern, false);
+        assert_eq!(keys.slot_caps[0], context);
+        assert_eq!(keys.slot_caps[1], 0);
+        assert_eq!(keys.recent.slot_caps[0], SWA);
+        assert_eq!(keys.data.len(), N_KV * context * Q2_BYTES);
+        assert_eq!(keys.scales.as_ref().unwrap().len(), N_KV * context);
+        assert!(values.scales.is_none());
+
+        let mut k = vec![0.0f32; KV_CH];
+        let mut v = vec![0.0f32; KV_CH];
+        for i in 0..KV_CH {
+            k[i] = ((i * 13 + 1) % 37) as f32 / 11.0 - 1.5;
+            v[i] = ((i * 7 + 2) % 31) as f32 / 8.0 - 1.875;
+        }
+        rms_heads(&mut v, N_KV, HEAD_DIM, EPS);
+        keys.store(0, 0, &k, false);
+        values.store(0, 0, &v, false);
+        assert!(keys.data[..Q2_BYTES].iter().any(|&x| x != 0));
+        assert!(values.data[..Q2_BYTES].iter().any(|&x| x != 0));
+
+        // A sliding slot is ring-buffered in Q8 and consumes no Q2 history.
+        let q2_before = keys.data.clone();
+        keys.store(1, SWA, &k, true);
+        assert_eq!(keys.data, q2_before);
+        let vector = keys.recent.vector(1, 0, SWA);
+        let restored = keys.recent.data[vector * HEAD_DIM] as f32 * keys.recent.scales[vector];
+        assert!((restored - k[0]).abs() < 0.02);
     }
 }

@@ -28,3 +28,28 @@ Decode ceiling at 17.13 GB/s: 3.5 / 17.13 ≈ **4.9 tok/s**.
 Q2_K is 84 bytes / 256 elements = 0.328 B/element, against IQ4_NL at 0.5625 and Q8_0 at 1.0625. Requantizing the whole file to Q2_K (a quant-of-a-quant, quality loss) lands near **2.0 GB/token**, about **8.6 tok/s** at the same bandwidth. That is the large lever. Kernel work can only close the gap to the ceiling of whichever file is loaded.
 
 KV at context 512 in f32 is about 200 MB and is not the bandwidth term.
+
+## Native 1M context KV capacity
+
+Inkling has 40 sliding visits and eight global visits. Keeping the sliding
+visits in 1024-token rings removes them from the asymptotic cost. At
+1,048,576 tokens, Q8 K/V for the eight global visits alone would still need
+about 16.5 GiB, so it cannot coexist with the 10.1 GiB Q2_K model on this
+machine.
+
+The 1M candidate rotates each 128-value global K/V head with an orthonormal
+signed Hadamard transform, packs four Lloyd-Max indices per byte, stores one
+f16 RMS scale for each key vector, and keeps the newest 1024 positions in Q8.
+Its full allocation is:
+
+| piece | bytes at 1,048,576 |
+| --- | ---: |
+| global K codes, 8 visits × 8 heads × 32 B/token | 2.000 GiB |
+| global V codes, same | 2.000 GiB |
+| global K f16 scales | 0.125 GiB |
+| Q8 recent rings for all 48 visits, K + V | 0.097 GiB |
+| total KV | **4.222 GiB** |
+
+This establishes an allocation ceiling, not a qualified context result. The
+scalar packed attention kernel still needs an AVX2 GQA path, and the full 1M
+prefill, retrieval, and soak gates have not run.
