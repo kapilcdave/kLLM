@@ -7,7 +7,9 @@
 
 use std::{
     fmt,
-    path::Path,
+    fs::{self, File},
+    io::{BufReader, BufWriter, Read, Write},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -27,6 +29,7 @@ pub enum ModelError {
     ContextFull { context: usize },
     Gpu(String),
     BadToken(u32),
+    ContextState(String),
 }
 
 impl fmt::Display for ModelError {
@@ -42,6 +45,7 @@ impl fmt::Display for ModelError {
             }
             Self::Gpu(m) => write!(f, "GPU: {m}"),
             Self::BadToken(t) => write!(f, "token id {t} is outside the vocabulary"),
+            Self::ContextState(m) => write!(f, "context state: {m}"),
         }
     }
 }
@@ -952,6 +956,42 @@ impl Model {
         &self.file.info
     }
 
+    /// A compact identity for context-state compatibility.
+    ///
+    /// The GGUF header and tensor directory are hashed in full, together
+    /// with samples spread across the tensor payload. This is deliberately
+    /// cheap enough to compute when saving or restoring a context image; it
+    /// is a compatibility fingerprint, not a cryptographic content digest.
+    fn context_fingerprint(&self) -> [u64; 2] {
+        const SAMPLES: usize = 4096;
+        const WIDTH: usize = 64;
+        let bytes = self.file.mapped();
+        let mut hashes = [0xcbf2_9ce4_8422_2325_u64, 0x8422_2325_cbf2_9ce4_u64];
+        let mut absorb = |chunk: &[u8]| {
+            for &byte in chunk {
+                hashes[0] = (hashes[0] ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
+                hashes[1] =
+                    (hashes[1] ^ (byte as u64).rotate_left(1)).wrapping_mul(0x9e37_79b1_85eb_ca87);
+            }
+        };
+        absorb(&(bytes.len() as u64).to_le_bytes());
+        let header = (self.file.info.data_offset as usize).min(bytes.len());
+        absorb(&bytes[..header]);
+        if !bytes.is_empty() {
+            let stride = (bytes.len() / SAMPLES).max(WIDTH);
+            let mut offset = header.min(bytes.len() - 1);
+            while offset < bytes.len() {
+                absorb(&bytes[offset..(offset + WIDTH).min(bytes.len())]);
+                offset = offset.saturating_add(stride);
+                if offset == usize::MAX {
+                    break;
+                }
+            }
+            absorb(&bytes[bytes.len().saturating_sub(WIDTH)..]);
+        }
+        hashes
+    }
+
     /// Expert `index` of a 3-D expert tensor.
     ///
     /// Deliberately unpacked: the x8 layouts are a second copy of the
@@ -1304,6 +1344,16 @@ pub enum Logits {
     All,
 }
 
+const CONTEXT_MAGIC: &[u8; 8] = b"KLLMCTX\0";
+const CONTEXT_VERSION: u32 = 1;
+
+/// Metadata returned after saving or restoring a compiled context image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextStateInfo {
+    pub tokens: usize,
+    pub bytes: u64,
+}
+
 /// Per-conversation state: KV cache and preallocated scratch buffers.
 pub struct Session<'m> {
     model: &'m Model,
@@ -1449,6 +1499,236 @@ impl<'m> Session<'m> {
         self.context
     }
 
+    /// Tokens whose computed state is resident in this session.
+    pub fn history(&self) -> &[u32] {
+        &self.history
+    }
+
+    /// Persist the used portion of this session as a model-specific context
+    /// image. The file contains the canonical token ids alongside the
+    /// compiled KV/recurrent state, so a future format can rebuild it.
+    pub fn save_context(&mut self, path: impl AsRef<Path>) -> Result<ContextStateInfo, ModelError> {
+        #[cfg(feature = "cuda")]
+        if self.gpu.is_some() {
+            return Err(ModelError::ContextState(
+                "saving GPU-resident state is not implemented; use --gpu-layers 0".into(),
+            ));
+        }
+        self.materialize()?;
+        if self.history.len() != self.pos {
+            return Err(ModelError::ContextState(format!(
+                "token history has {} entries at position {}",
+                self.history.len(),
+                self.pos
+            )));
+        }
+
+        let path = path.as_ref();
+        let mut temporary_name = path.as_os_str().to_os_string();
+        temporary_name.push(format!(".tmp.{}", std::process::id()));
+        let temporary = PathBuf::from(temporary_name);
+        let result = (|| {
+            let file = File::create(&temporary).map_err(context_io)?;
+            let mut out = BufWriter::new(file);
+            out.write_all(CONTEXT_MAGIC).map_err(context_io)?;
+            write_u32(&mut out, CONTEXT_VERSION)?;
+            write_u32(&mut out, 0)?; // reserved flags
+            for value in self.model.context_fingerprint() {
+                write_u64(&mut out, value)?;
+            }
+            write_u64(&mut out, self.pos as u64)?;
+            write_u64(&mut out, self.context as u64)?;
+            let kv_dim = self.model.config.kv_dim();
+            let cpu_kv_layers = if kv_dim == 0 || self.context == 0 {
+                0
+            } else {
+                self.k_cache.len() / (self.context * kv_dim)
+            };
+            write_u64(&mut out, kv_dim as u64)?;
+            write_u64(&mut out, cpu_kv_layers as u64)?;
+            write_u64(&mut out, self.ssm_states.len() as u64)?;
+            write_u64(&mut out, self.history.len() as u64)?;
+            for &token in &self.history {
+                write_u32(&mut out, token)?;
+            }
+            let layer_stride = self.context * kv_dim;
+            let used = self.pos * kv_dim;
+            for layer in 0..cpu_kv_layers {
+                let start = layer * layer_stride;
+                write_u16s(&mut out, &self.k_cache[start..start + used])?;
+                write_u16s(&mut out, &self.v_cache[start..start + used])?;
+            }
+            for state in &self.ssm_states {
+                match state {
+                    None => out.write_all(&[0]).map_err(context_io)?,
+                    Some(state) => {
+                        out.write_all(&[1]).map_err(context_io)?;
+                        write_u64(&mut out, state.conv.len() as u64)?;
+                        write_u64(&mut out, state.matrix.len() as u64)?;
+                        write_f32s(&mut out, &state.conv)?;
+                        write_f32s(&mut out, &state.matrix)?;
+                    }
+                }
+            }
+            out.flush().map_err(context_io)?;
+            out.get_ref().sync_all().map_err(context_io)?;
+            let bytes = out.get_ref().metadata().map_err(context_io)?.len();
+            drop(out);
+            fs::rename(&temporary, path).map_err(context_io)?;
+            Ok(ContextStateInfo {
+                tokens: self.pos,
+                bytes,
+            })
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
+
+    /// Restore a compiled context image into this already-allocated session.
+    pub fn load_context(&mut self, path: impl AsRef<Path>) -> Result<ContextStateInfo, ModelError> {
+        #[cfg(feature = "cuda")]
+        if self.gpu.is_some() {
+            return Err(ModelError::ContextState(
+                "loading GPU-resident state is not implemented; use --gpu-layers 0".into(),
+            ));
+        }
+        let file = File::open(path.as_ref()).map_err(context_io)?;
+        let bytes = file.metadata().map_err(context_io)?.len();
+        let mut input = BufReader::new(file);
+        let mut magic = [0_u8; 8];
+        input.read_exact(&mut magic).map_err(context_io)?;
+        if &magic != CONTEXT_MAGIC {
+            return Err(ModelError::ContextState("not a kLLM context image".into()));
+        }
+        let version = read_u32(&mut input)?;
+        if version != CONTEXT_VERSION {
+            return Err(ModelError::ContextState(format!(
+                "unsupported version {version}; expected {CONTEXT_VERSION}"
+            )));
+        }
+        let _flags = read_u32(&mut input)?;
+        let fingerprint = [read_u64(&mut input)?, read_u64(&mut input)?];
+        if fingerprint != self.model.context_fingerprint() {
+            return Err(ModelError::ContextState(
+                "model fingerprint does not match this context image".into(),
+            ));
+        }
+        let position = read_usize(&mut input, "position")?;
+        let _saved_context = read_usize(&mut input, "saved context")?;
+        let kv_dim = read_usize(&mut input, "KV dimension")?;
+        let cpu_kv_layers = read_usize(&mut input, "KV layers")?;
+        let state_layers = read_usize(&mut input, "state layers")?;
+        let history_len = read_usize(&mut input, "history length")?;
+        if position > self.context {
+            return Err(ModelError::ContextState(format!(
+                "image has {position} tokens but this session holds {}",
+                self.context
+            )));
+        }
+        if history_len != position {
+            return Err(ModelError::ContextState(format!(
+                "history length {history_len} does not match position {position}"
+            )));
+        }
+        let expected_kv_dim = self.model.config.kv_dim();
+        let expected_kv_layers = if expected_kv_dim == 0 || self.context == 0 {
+            0
+        } else {
+            self.k_cache.len() / (self.context * expected_kv_dim)
+        };
+        if kv_dim != expected_kv_dim || cpu_kv_layers != expected_kv_layers {
+            return Err(ModelError::ContextState(format!(
+                "cache shape {cpu_kv_layers}x{kv_dim} does not match session {expected_kv_layers}x{expected_kv_dim}"
+            )));
+        }
+        if state_layers != self.ssm_states.len() {
+            return Err(ModelError::ContextState(format!(
+                "state has {state_layers} layers; model has {}",
+                self.ssm_states.len()
+            )));
+        }
+
+        let mut history = Vec::with_capacity(history_len);
+        for _ in 0..history_len {
+            let token = read_u32(&mut input)?;
+            if token as usize >= self.model.config.n_vocab {
+                return Err(ModelError::BadToken(token));
+            }
+            history.push(token);
+        }
+        let used = position
+            .checked_mul(kv_dim)
+            .ok_or_else(|| ModelError::ContextState("KV size overflow".into()))?;
+        let cache_values = used
+            .checked_mul(cpu_kv_layers)
+            .ok_or_else(|| ModelError::ContextState("KV size overflow".into()))?;
+        let mut saved_k = Vec::with_capacity(cache_values);
+        let mut saved_v = Vec::with_capacity(cache_values);
+        for _ in 0..cpu_kv_layers {
+            saved_k.extend(read_u16_vec(&mut input, used)?);
+            saved_v.extend(read_u16_vec(&mut input, used)?);
+        }
+
+        let mut saved_states = Vec::with_capacity(state_layers);
+        for (layer, expected) in self.ssm_states.iter().enumerate() {
+            let mut present = [0_u8; 1];
+            input.read_exact(&mut present).map_err(context_io)?;
+            match (present[0], expected) {
+                (0, None) => saved_states.push(None),
+                (1, Some(expected)) => {
+                    let conv_len = read_usize(&mut input, "convolution state")?;
+                    let matrix_len = read_usize(&mut input, "matrix state")?;
+                    if conv_len != expected.conv.len() || matrix_len != expected.matrix.len() {
+                        return Err(ModelError::ContextState(format!(
+                            "recurrent state shape mismatch at layer {layer}"
+                        )));
+                    }
+                    saved_states.push(Some(SsmSnapshot {
+                        conv: read_f32_vec(&mut input, conv_len)?,
+                        matrix: read_f32_vec(&mut input, matrix_len)?,
+                    }));
+                }
+                _ => {
+                    return Err(ModelError::ContextState(format!(
+                        "recurrent layer kind mismatch at layer {layer}"
+                    )));
+                }
+            }
+        }
+        let mut trailing = [0_u8; 1];
+        if input.read(&mut trailing).map_err(context_io)? != 0 {
+            return Err(ModelError::ContextState(
+                "trailing bytes after state".into(),
+            ));
+        }
+
+        let layer_stride = self.context * kv_dim;
+        for layer in 0..cpu_kv_layers {
+            let cache_start = layer * layer_stride;
+            let saved_start = layer * used;
+            self.k_cache[cache_start..cache_start + used]
+                .copy_from_slice(&saved_k[saved_start..saved_start + used]);
+            self.v_cache[cache_start..cache_start + used]
+                .copy_from_slice(&saved_v[saved_start..saved_start + used]);
+        }
+        for (state, saved) in self.ssm_states.iter_mut().zip(&saved_states) {
+            if let (Some(state), Some(saved)) = (state.as_mut(), saved.as_ref()) {
+                state.restore(saved);
+            }
+        }
+        self.pos = position;
+        self.history = history;
+        self.replay_from = position;
+        self.replay = false;
+        self.checkpoint = None;
+        Ok(ContextStateInfo {
+            tokens: position,
+            bytes,
+        })
+    }
+
     /// Bytes held by the KV cache and scratch buffers.
     pub fn allocated_bytes(&self) -> u64 {
         let f32s = self.x.len()
@@ -1560,10 +1840,10 @@ impl<'m> Session<'m> {
                     0
                 }
             };
-            self.history.truncate(next);
             self.replay = next != self.replay_from;
         }
         self.pos = next;
+        self.history.truncate(next);
     }
 
     /// Save the recurrent state at the current position, so a later rewind to
@@ -1650,9 +1930,7 @@ impl<'m> Session<'m> {
                 Logits::Last => Rows::None,
             };
             self.forward_batch(chunk, rows)?;
-            if self.model.config.ssm.is_some() {
-                self.history.extend_from_slice(chunk);
-            }
+            self.history.extend_from_slice(chunk);
             if want == Logits::All {
                 self.all_logits
                     .extend_from_slice(&self.logits[..chunk.len() * n_vocab]);
@@ -2265,6 +2543,78 @@ impl<'m> Session<'m> {
         self.profiler.lap(7);
         Ok(())
     }
+}
+
+fn context_io(error: std::io::Error) -> ModelError {
+    ModelError::ContextState(error.to_string())
+}
+
+fn write_u16s(out: &mut impl Write, values: &[u16]) -> Result<(), ModelError> {
+    // SAFETY: the crate only builds on little-endian targets, `u16` has no
+    // invalid bit patterns, and the byte slice cannot outlive `values`.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+    };
+    out.write_all(bytes).map_err(context_io)
+}
+
+fn write_f32s(out: &mut impl Write, values: &[f32]) -> Result<(), ModelError> {
+    // SAFETY: as above; every f32 bit pattern is valid.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+    };
+    out.write_all(bytes).map_err(context_io)
+}
+
+fn write_u32(out: &mut impl Write, value: u32) -> Result<(), ModelError> {
+    out.write_all(&value.to_le_bytes()).map_err(context_io)
+}
+
+fn write_u64(out: &mut impl Write, value: u64) -> Result<(), ModelError> {
+    out.write_all(&value.to_le_bytes()).map_err(context_io)
+}
+
+fn read_u32(input: &mut impl Read) -> Result<u32, ModelError> {
+    let mut bytes = [0_u8; 4];
+    input.read_exact(&mut bytes).map_err(context_io)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_u64(input: &mut impl Read) -> Result<u64, ModelError> {
+    let mut bytes = [0_u8; 8];
+    input.read_exact(&mut bytes).map_err(context_io)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn read_usize(input: &mut impl Read, name: &str) -> Result<usize, ModelError> {
+    usize::try_from(read_u64(input)?)
+        .map_err(|_| ModelError::ContextState(format!("{name} exceeds this platform")))
+}
+
+fn read_u16_vec(input: &mut impl Read, count: usize) -> Result<Vec<u16>, ModelError> {
+    let mut values = vec![0_u16; count];
+    // SAFETY: the mutable byte view spans the initialized vector exactly.
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            values.as_mut_ptr().cast::<u8>(),
+            std::mem::size_of_val(values.as_slice()),
+        )
+    };
+    input.read_exact(bytes).map_err(context_io)?;
+    Ok(values)
+}
+
+fn read_f32_vec(input: &mut impl Read, count: usize) -> Result<Vec<f32>, ModelError> {
+    let mut values = vec![0.0_f32; count];
+    // SAFETY: the mutable byte view spans the initialized vector exactly.
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            values.as_mut_ptr().cast::<u8>(),
+            std::mem::size_of_val(values.as_slice()),
+        )
+    };
+    input.read_exact(bytes).map_err(context_io)?;
+    Ok(values)
 }
 
 #[derive(Clone, Copy)]

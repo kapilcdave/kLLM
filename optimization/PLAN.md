@@ -24,3 +24,54 @@ Correctness: `kernels::tests::kernels_agree_with_reference` and
 library suite has one pre-existing AArch64 failure in
 `vector_exp_and_swiglu_are_accurate` (absolute difference 0.000057 in an
 unrelated exponential approximation).
+
+## 2026-11-28 — persistent compiled context MVP
+
+Target: avoid recomputing a repeated prompt prefix while preserving the exact
+continuation distribution. The candidate includes loading the `.kctx` image;
+the control computes the full prefix and the same suffix. `bench-context`
+brackets each candidate with two controls and rejects any run whose
+continuation logits differ bit-for-bit.
+
+Implemented:
+
+- model-fingerprinted, versioned `.kctx` files;
+- original token ids plus used CPU KV rows and recurrent state;
+- atomic context-image replacement;
+- `run --save-context/--load-context` and `chat --memory`;
+- a control/candidate/control benchmark command;
+- explicit rejection of GPU-resident state until device transfer exists.
+
+Correctness: the generated runnable GGUF test restores a 32-token prefix and
+produces bit-identical suffix logits. Both default-feature and CPU-only
+versions pass. The CLI unit suite passes. The full library suite remains at
+86/87 because of the pre-existing AArch64
+`vector_exp_and_swiglu_are_accurate` tolerance failure noted above.
+
+Accepted real-model result: release CPU build on `arm64-apple-darwin`, five
+threads, NEON kernels, AC power, SmolLM2-135M-Instruct Q4_0 (77.6 MB file), a
+512-token prefix and one-token suffix. Six candidate runs were each bracketed
+by full-prefill controls:
+
+| Metric | Full prefill | Warm `.kctx` restore |
+|---|---:|---:|
+| Median TTFT path | 25.8846 s | 0.0899 s |
+| Context image | — | 11.3 MiB |
+| Speedup | 1x | **287.97x** |
+| Continuation | reference | bit-identical logits, 6/6 |
+
+Individual restore samples were 0.0812, 0.0983, 0.0812, 0.1145, 0.0814 and
+0.1236 seconds. The 12 neighbouring controls ranged from 25.0215 to 27.9248
+seconds, so every candidate beat both controls by far more than noise. The
+machine reported `AC Power`, although its battery status also said
+`discharging`; no GPU job was involved. A 2,048-token run was stopped cleanly
+after several minutes because this CPU attention path made the full bracketed
+qualification unsuitable for an interactive run.
+
+The generated one-layer fixture also measured 2.7 ms full-prefill median
+versus 0.6 ms warm restore (4.44x), but that remains only a smoke result. To
+repeat the real-model protocol:
+
+```text
+kllm bench-context model.gguf -p 2048 --suffix 1 --repeat 6
+```

@@ -39,10 +39,12 @@ usage:
   kllm run MODEL.gguf --prompt TEXT [-n N] [--chat] [--system TEXT] [--context N]
            [--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty R]
            [--seed S] [--threads N] [--batch N] [--ignore-eos] [--no-think]
+           [--load-context FILE] [--save-context FILE]
            [--gpu-layers N|auto] [--gpu-only]
            [--ram-gib N|auto|all]
   kllm chat MODEL.gguf [--system TEXT] [-n 512] [--context N] [--no-think]
-           [--temp T] [--top-k K] [--top-p P] [--min-p P] [--threads N] [--ram-gib N]
+           [--memory FILE] [--temp T] [--top-k K] [--top-p P] [--min-p P]
+           [--threads N] [--ram-gib N]
   kllm serve MODEL.gguf [--host 127.0.0.1] [--port 8787] [--context N] [--batch N]
            [--api-key KEY] [--max-tokens N] [--think] [--quiet]
            [--temp T] [--top-k K] [--top-p P] [--min-p P] [--threads N] [--ram-gib N]
@@ -50,6 +52,7 @@ usage:
   kllm compare REFERENCE.gguf TEST.gguf --file TEXT [--context 512] [--chunks N] [--threads N]
   kllm devices
   kllm bench MODEL.gguf [-p 128] [-n 64] [--threads N] [--repeat 3] [--profile] [--json] [--gpu-layers N|auto] [--gpu-only]
+  kllm bench-context MODEL.gguf [-p 2048] [--suffix 1] [--repeat 6] [--threads N] [--batch N]
   kllm inkling MODEL.gguf --tokens ID,ID,... [-n N] [--context N] [--threads N] [--top K] [--ignore-eos]";
 
 struct Args(Vec<String>);
@@ -115,6 +118,7 @@ fn run(args: &Args) -> Result<(), String> {
         Some("perplexity") => cmd_perplexity(args),
         Some("compare") => cmd_compare(args),
         Some("bench") => cmd_bench(args),
+        Some("bench-context") => cmd_bench_context(args),
         Some("devices") => cmd_devices(),
         Some("inkling") => cmd_inkling(args),
         Some("help" | "--help" | "-h") => {
@@ -864,6 +868,11 @@ fn cmd_run(args: &Args) -> Result<(), String> {
         .value(&["--prompt", "-p"])?
         .ok_or("usage: missing --prompt")?
         .into();
+    let load_context = args.value(&["--load-context"])?.map(str::to_string);
+    let save_context = args.value(&["--save-context"])?.map(str::to_string);
+    if load_context.is_some() && args.has("--chat") {
+        return Err("--load-context currently accepts a raw suffix; use `kllm chat --memory` for persistent chat".into());
+    }
     let n_predict: usize = args.or(&["-n", "--n-predict"], 256)?;
     let info = inspect_file(path).map_err(|e| e.to_string())?;
     let config = Config::from_gguf(&info).map_err(|e| e.to_string())?;
@@ -882,19 +891,29 @@ fn cmd_run(args: &Args) -> Result<(), String> {
     } else {
         prompt
     };
-    let mut tokens = tokenizer.encode(&text, true, true);
-    if tokens.is_empty() {
+    let prompt_tokens = tokenizer.encode(&text, load_context.is_none(), true);
+    if prompt_tokens.is_empty() {
         return Err("prompt tokenized to nothing".into());
     }
     let batch: usize = args.or(
         &["--batch", "-b"],
-        default_batch(&config).min(tokens.len().max(1)),
+        default_batch(&config).min(prompt_tokens.len().max(1)),
     )?;
-    let model = load_with_plan(args, gpu_request(args)?, path, context, batch, threads)?;
-    if tokens.len() >= context {
+    let state_requested = load_context.is_some() || save_context.is_some();
+    let gpu = if state_requested
+        && !args.has("--gpu-layers")
+        && !args.has("-ngl")
+        && !args.has("--gpu-only")
+    {
+        GpuRequest::Off
+    } else {
+        gpu_request(args)?
+    };
+    let model = load_with_plan(args, gpu, path, context, batch, threads)?;
+    if prompt_tokens.len() >= context {
         return Err(format!(
             "prompt is {} tokens; context is {context}",
-            tokens.len()
+            prompt_tokens.len()
         ));
     }
     let mut sampler = Sampler::new(SamplerConfig {
@@ -911,20 +930,49 @@ fn cmd_run(args: &Args) -> Result<(), String> {
     let mut session = model
         .new_session(context, batch)
         .map_err(|e| e.to_string())?;
+    if let Some(path) = &load_context {
+        let start = Instant::now();
+        let restored = session.load_context(path).map_err(|e| e.to_string())?;
+        eprintln!(
+            "kllm: restored {} compiled context tokens ({:.1} MiB) in {:.3} s",
+            restored.tokens,
+            restored.bytes as f64 / MIB,
+            start.elapsed().as_secs_f64()
+        );
+    }
+    if session.position() + prompt_tokens.len() >= context {
+        return Err(format!(
+            "restored {} tokens plus {} prompt tokens do not fit context {context}",
+            session.position(),
+            prompt_tokens.len()
+        ));
+    }
+    let mut tokens = session.history().to_vec();
+    tokens.extend_from_slice(&prompt_tokens);
     let mut stdout = io::stdout().lock();
     let mut stream = Utf8Stream::default();
     if !args.has("--chat") {
-        let _ = write!(stdout, "{}", tokenizer.decode(&tokens, false));
+        let _ = write!(stdout, "{}", tokenizer.decode(&prompt_tokens, false));
         let _ = stdout.flush();
     }
 
     let start = Instant::now();
-    let prompt_len = tokens.len();
+    let prompt_len = prompt_tokens.len();
     let mut logits = session
-        .forward(&tokens, Logits::Last)
+        .forward(&prompt_tokens, Logits::Last)
         .map_err(|e| e.to_string())?
         .to_vec();
     let prompt_time = start.elapsed();
+    if let Some(path) = &save_context {
+        let start = Instant::now();
+        let saved = session.save_context(path).map_err(|e| e.to_string())?;
+        eprintln!(
+            "kllm: saved {} compiled context tokens ({:.1} MiB) in {:.3} s to {path}",
+            saved.tokens,
+            saved.bytes as f64 / MIB,
+            start.elapsed().as_secs_f64()
+        );
+    }
     let gen_start = Instant::now();
     let mut generated = 0;
     while generated < n_predict && session.position() < context {
@@ -999,12 +1047,22 @@ fn cmd_chat(args: &Args) -> Result<(), String> {
     }
     let think = !args.has("--no-think") && template.contains("<think>");
     let system = args.value(&["--system"])?.map(str::to_string);
+    let memory = args.value(&["--memory"])?.map(str::to_string);
     let context: usize = args.or(&["--context", "-c"], config.train_context.min(4096))?;
     let n_predict: usize = args.or(&["-n", "--n-predict"], 512)?;
     // A turn's prompt is short, so a narrow batch keeps the logits scratch
     // off the page cache the weights need.
     let batch: usize = args.or(&["--batch", "-b"], 64)?;
-    let model = load_with_plan(args, gpu_request(args)?, path, context, batch, threads)?;
+    let gpu = if memory.is_some()
+        && !args.has("--gpu-layers")
+        && !args.has("-ngl")
+        && !args.has("--gpu-only")
+    {
+        GpuRequest::Off
+    } else {
+        gpu_request(args)?
+    };
+    let model = load_with_plan(args, gpu, path, context, batch, threads)?;
     let tokenizer = Tokenizer::from_gguf(model.info()).map_err(|e| e.to_string())?;
     let mut sampler = Sampler::new(SamplerConfig {
         temperature: args.or(&["--temp"], 0.8)?,
@@ -1019,8 +1077,21 @@ fn cmd_chat(args: &Args) -> Result<(), String> {
         .new_session(context, batch)
         .map_err(|e| e.to_string())?;
     let mut stdout = io::stdout().lock();
-    let mut history: Vec<u32> = Vec::new();
-    let mut first = true;
+    let restored = memory
+        .as_deref()
+        .filter(|path| std::path::Path::new(path).exists());
+    if let Some(path) = restored {
+        let start = Instant::now();
+        let state = session.load_context(path).map_err(|e| e.to_string())?;
+        eprintln!(
+            "kllm: restored {} memory tokens ({:.1} MiB) in {:.3} s",
+            state.tokens,
+            state.bytes as f64 / MIB,
+            start.elapsed().as_secs_f64()
+        );
+    }
+    let mut history: Vec<u32> = session.history().to_vec();
+    let mut first = history.is_empty();
     eprintln!("kllm: chat ready; blank line or Ctrl-D to leave");
 
     loop {
@@ -1078,6 +1149,22 @@ fn cmd_chat(args: &Args) -> Result<(), String> {
                 .forward(&[next], Logits::Last)
                 .map_err(|e| e.to_string())?
                 .to_vec();
+        }
+        // If generation stopped because of the token limit, the final token
+        // has been printed but not yet fed back through the model. Materialise
+        // it before persisting so token history and compiled state agree.
+        if session.position() < history.len() {
+            session
+                .forward(&history[session.position()..], Logits::Last)
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(path) = &memory {
+            let state = session.save_context(path).map_err(|e| e.to_string())?;
+            eprintln!(
+                "kllm: memory saved: {} tokens, {:.1} MiB",
+                state.tokens,
+                state.bytes as f64 / MIB
+            );
         }
         let _ = writeln!(stdout, "{}", stream.push(&[]));
         eprintln!(
@@ -1513,6 +1600,126 @@ fn cmd_bench(args: &Args) -> Result<(), String> {
             );
         }
     }
+    Ok(())
+}
+
+/// Compare a full repeated prefill against restoring its compiled state.
+/// Each candidate is bracketed by controls to expose host-load noise.
+fn cmd_bench_context(args: &Args) -> Result<(), String> {
+    let path = args.positional(1, "GGUF path")?;
+    let threads = init_threads(args)?;
+    let n_prompt: usize = args.or(&["-p", "--n-prompt"], 2048)?;
+    let n_suffix: usize = args.or(&["--suffix"], 1)?;
+    let repeats: usize = args.or(&["--repeat", "-r"], 6)?.max(1);
+    if n_prompt == 0 || n_suffix == 0 {
+        return Err("--n-prompt and --suffix must be at least 1".into());
+    }
+    let info = inspect_file(path).map_err(|e| e.to_string())?;
+    let config = Config::from_gguf(&info).map_err(|e| e.to_string())?;
+    let batch: usize = args.or(&["--batch", "-b"], default_batch(&config))?;
+    let context = n_prompt
+        .checked_add(n_suffix + 1)
+        .ok_or("context length overflow")?;
+    // Context persistence is CPU-only in the first format, so this command
+    // deliberately holds hardware placement fixed there.
+    let model = load_with_plan(args, GpuRequest::Off, path, context, batch, threads)?;
+    let vocab = model.config.n_vocab as u32;
+    let prompt: Vec<u32> = (0..n_prompt as u32)
+        .map(|i| (i.wrapping_mul(7919).wrapping_add(13)) % vocab)
+        .collect();
+    let suffix: Vec<u32> = (0..n_suffix as u32)
+        .map(|i| (i.wrapping_mul(3571).wrapping_add(29)) % vocab)
+        .collect();
+    let state_path =
+        std::env::temp_dir().join(format!("kllm-bench-context-{}.kctx", std::process::id()));
+    let mut session = model
+        .new_session(context, batch)
+        .map_err(|e| e.to_string())?;
+    session
+        .forward(&prompt[..prompt.len().min(8)], Logits::Last)
+        .map_err(|e| e.to_string())?;
+    session.truncate(0);
+    session
+        .forward(&prompt, Logits::Last)
+        .map_err(|e| e.to_string())?;
+    let image = session
+        .save_context(&state_path)
+        .map_err(|e| e.to_string())?;
+
+    let timed_full = |session: &mut Session<'_>| -> Result<(f64, Vec<f32>), String> {
+        session.truncate(0);
+        let start = Instant::now();
+        session
+            .forward(&prompt, Logits::Last)
+            .map_err(|e| e.to_string())?;
+        let logits = session
+            .forward(&suffix, Logits::Last)
+            .map_err(|e| e.to_string())?
+            .to_vec();
+        Ok((start.elapsed().as_secs_f64(), logits))
+    };
+    let timed_restore = |session: &mut Session<'_>| -> Result<(f64, Vec<f32>), String> {
+        session.truncate(0);
+        let start = Instant::now();
+        session
+            .load_context(&state_path)
+            .map_err(|e| e.to_string())?;
+        let logits = session
+            .forward(&suffix, Logits::Last)
+            .map_err(|e| e.to_string())?
+            .to_vec();
+        Ok((start.elapsed().as_secs_f64(), logits))
+    };
+
+    let (mut controls, mut restores) = (Vec::with_capacity(repeats), Vec::with_capacity(repeats));
+    for sample in 0..repeats {
+        let (before, expected) = timed_full(&mut session)?;
+        let (restored, actual) = timed_restore(&mut session)?;
+        let (after, after_logits) = timed_full(&mut session)?;
+        let identical = actual
+            .iter()
+            .zip(&expected)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+            && after_logits
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+        if !identical {
+            let _ = std::fs::remove_file(&state_path);
+            return Err("restored context changed continuation logits".into());
+        }
+        controls.push((before + after) / 2.0);
+        restores.push(restored);
+        eprintln!(
+            "kllm: sample {}/{}: control {:.4}/{:.4} s, restore {:.4} s",
+            sample + 1,
+            repeats,
+            before,
+            after,
+            restored
+        );
+    }
+    let _ = std::fs::remove_file(&state_path);
+    let median = |values: &[f64]| {
+        let mut sorted = values.to_vec();
+        sorted.sort_unstable_by(f64::total_cmp);
+        let middle = sorted.len() / 2;
+        if sorted.len().is_multiple_of(2) {
+            (sorted[middle - 1] + sorted[middle]) / 2.0
+        } else {
+            sorted[middle]
+        }
+    };
+    let control = median(&controls);
+    let restore = median(&restores);
+    println!("kLLM compiled-context benchmark");
+    println!("  prompt:             {n_prompt} tokens");
+    println!("  suffix:             {n_suffix} tokens");
+    println!("  context image:      {:.1} MiB", image.bytes as f64 / MIB);
+    println!("  full prefill:       {control:.4} s median of {repeats}");
+    println!("  warm restore:       {restore:.4} s median of {repeats}");
+    println!("  TTFT-path speedup:  {:.2}x", control / restore.max(1e-9));
+    println!("  output equivalence: bit-identical logits");
     Ok(())
 }
 

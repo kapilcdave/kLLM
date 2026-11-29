@@ -128,6 +128,49 @@ kllm bench MODEL.gguf [-p 128] [-n 64] [--profile] [--json]
 kllm devices
 ```
 
+## Persistent compiled context
+
+kLLM can persist a conversation's computed context as a `.kctx` image. The
+image contains the original token ids plus the used KV cache and recurrent
+state, so restoring it skips prefill for the saved prefix instead of merely
+loading text and processing it again.
+
+Compile a stable prefix, then ask different suffixes against it:
+
+```sh
+./target/release/kllm run model.gguf \
+  --prompt "The stable project context goes here..." \
+  --save-context project.kctx -n 0
+
+./target/release/kllm run model.gguf \
+  --load-context project.kctx \
+  --prompt $'\nQuestion: what should happen next?' -n 200
+```
+
+Or make an interactive chat survive process restarts. The file is created on
+the first turn and atomically replaced after each later turn:
+
+```sh
+./target/release/kllm chat model.gguf --memory kapil.kctx
+```
+
+Context images are model-specific and carry a model fingerprint; kLLM rejects
+an image from different weights or with an incompatible cache shape. The first
+format supports CPU-resident execution. Supplying a memory option disables
+automatic GPU placement; explicitly requesting GPU layers reports that device
+state persistence is not implemented yet.
+
+`.kctx` files contain recoverable prompt token ids and must be protected like
+the source conversation; this first format is not encrypted.
+
+Measure the claim on a real model with controls on both sides of every restore.
+The command includes context-image loading in the candidate time and exits with
+an error if restored continuation logits are not bit-identical:
+
+```sh
+./target/release/kllm bench-context model.gguf -p 2048 --suffix 1 --repeat 6
+```
+
 `run`, `perplexity` and `bench` use automatic GPU placement by default and
 take `--gpu-layers N` (or `-ngl N`): the
 last N blocks run on the GPU, and N at or above the block count also moves
