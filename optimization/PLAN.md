@@ -75,3 +75,26 @@ repeat the real-model protocol:
 ```text
 kllm bench-context model.gguf -p 2048 --suffix 1 --repeat 6
 ```
+
+### Dell x86 qualification
+
+The exact published commit `549bf887db572e441690041e74256d757e9bd1c9`
+was built in an isolated worktree on the Dell Precision 5520 with CUDA
+disabled. The normal checkout, live 35B server and data recorders were not
+modified or stopped.
+
+- The full serial test matrix passed: 87 library tests, persistent-context,
+  generation, divergence, perplexity, streaming, tokenizer and CLI tests.
+- SmolLM2-135M-Instruct Q4_0, four AVX2 threads, 512-token prefix: 0.8234 s
+  full prefill versus 0.0166 s restore, **49.75x**, 11.3 MiB image.
+- The same model at 2,048 tokens: 7.9854 s versus 0.0381 s, **209.86x**,
+  45.0 MiB image.
+- Both context cells used six candidates bracketed by twelve controls; every
+  continuation was bit-identical.
+
+The Dell was a shared host: a Qwen3.5-35B kLLM server and recorders remained
+active, load reached 4.95/5.25/3.88, and 5.2 GiB of swap was allocated. These
+numbers qualify correctness and establish a strong effect, but they are not
+an idle-machine publication run. Exact samples, hashes and the accompanying
+six-round `llama-bench` comparison are in
+`evals/dell-context-2026-11-28/`.

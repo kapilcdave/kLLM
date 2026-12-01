@@ -31,7 +31,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--model', type=Path, required=True)
     p.add_argument('--out', type=Path, required=True)
-    p.add_argument('--rounds', type=int, default=3)
+    # Six samples is the minimum used by the optimisation protocol. Keeping it
+    # as the default prevents a quick smoke run from being mistaken for a
+    # publishable comparison.
+    p.add_argument('--rounds', type=int, default=6)
     p.add_argument('--timeout', type=int, default=600)
     p.add_argument('--llama-repack', choices=['0', '1'], default='1')
     p.add_argument('--llama-bench', default='/home/kapil/ai/llama.cpp/cpu/llama-b12099/llama-bench')
