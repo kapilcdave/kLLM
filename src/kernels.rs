@@ -45,9 +45,12 @@ pub fn dot_input(kind: GgmlType) -> DotInput {
         | GgmlType::Q5_1
         | GgmlType::Q8_0
         | GgmlType::IQ4NL => DotInput::Q8_0,
-        GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => {
-            DotInput::Q8K
-        }
+        GgmlType::Q2K
+        | GgmlType::Q3K
+        | GgmlType::Q4K
+        | GgmlType::Q5K
+        | GgmlType::Q6K
+        | GgmlType::IQ2XXS => DotInput::Q8K,
         _ => DotInput::F32,
     }
 }
@@ -428,6 +431,34 @@ pub fn dot_scalar(kind: GgmlType, row: &[u8], x: &Prepared<'_>) -> f32 {
                 })
                 .sum()
         }
+        (GgmlType::IQ2XXS, Prepared::Q8K(x)) => row
+            .chunks_exact(66)
+            .zip(x)
+            .map(|(w, a)| {
+                let mut total = 0_i32;
+                for ib32 in 0..8 {
+                    let words = &w[2 + ib32 * 8..2 + ib32 * 8 + 8];
+                    let packed = u32::from_le_bytes(words[4..8].try_into().unwrap());
+                    let scale2 = 1 + 2 * (packed >> 28) as i32;
+                    let mut sub = 0_i32;
+                    for (l, &index) in words[..4].iter().enumerate() {
+                        let grid = crate::quant::IQ2_XXS_GRID[index as usize].to_le_bytes();
+                        let signs =
+                            crate::quant::IQ2_XXS_SIGNS[((packed >> (7 * l)) & 127) as usize];
+                        for j in 0..8 {
+                            let q = if signs & (1 << j) != 0 {
+                                -(grid[j] as i32)
+                            } else {
+                                grid[j] as i32
+                            };
+                            sub += q * a.qs[ib32 * 32 + l * 8 + j] as i32;
+                        }
+                    }
+                    total += scale2 * sub;
+                }
+                half(w, 0) * a.d * 0.125 * total as f32
+            })
+            .sum(),
         // Q2_K: sixteen sub-blocks of sixteen values, each with a 4-bit
         // scale and a 4-bit minimum packed into one byte. Sub-block j takes
         // its quants from byte 16 + 32*(j/8) + 16*(j%2) of the block, shifted
@@ -2315,7 +2346,7 @@ mod tests {
         // Keep f16 scales finite and modest.
         let scale_offsets: &[usize] = match kind {
             GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q4_1 | GgmlType::Q5_1 => &[0, 2],
-            GgmlType::Q5_0 | GgmlType::IQ4NL => &[0],
+            GgmlType::Q5_0 | GgmlType::IQ4NL | GgmlType::IQ2XXS => &[0],
             GgmlType::Q6K => &[208],
             // Q2_K keeps its scale and minimum at the end of the block.
             GgmlType::Q2K => &[80, 82],
@@ -2331,7 +2362,8 @@ mod tests {
     }
 
     /// Types whose blocks can be filled with random bytes (finite scales).
-    const RANDOM_TYPES: [GgmlType; 9] = [
+    const RANDOM_TYPES: [GgmlType; 10] = [
+        GgmlType::IQ2XXS,
         GgmlType::Q2K,
         GgmlType::Q3K,
         GgmlType::Q4K,

@@ -98,3 +98,27 @@ numbers qualify correctness and establish a strong effect, but they are not
 an idle-machine publication run. Exact samples, hashes and the accompanying
 six-round `llama-bench` comparison are in
 `evals/dell-context-2026-11-28/`.
+
+## 2026-12-01 — IQ2_XXS CPU enablement
+
+Target: remove the GGUF weight-type blocker for CPU Qwen3.5-35B-A3B without
+making a speed or model-quality claim before the real file is available.
+
+Implemented GGML type 16 (`IQ2_XXS`), its exact 66-byte/256-value block
+layout, the canonical 256-entry magnitude codebook, sign and sub-block-scale
+unpacking, and a direct integer dot against Q8_K activations. The checked-in
+codebook was mechanically compared with current llama.cpp's canonical table.
+
+Qualification so far:
+
+- a hand-constructed fixture checks codebook lookup, sign bits and scale;
+- randomized rows check the direct dot against full f32 dequantization;
+- all new tests pass in CPU-only and all-feature builds;
+- the full CPU-only library suite remains 87/88 because of the pre-existing
+  AArch64 `vector_exp_and_swiglu_are_accurate` tolerance failure (difference
+  0.000057), unchanged from the earlier log entry;
+- `cargo check --all-targets --all-features` passes.
+
+Not qualified: the 35B-A3B GGUF is not present on this machine, so model load,
+logits, perplexity, long-context stability and throughput remain unverified.
+GPU IQ2_XXS and routed-FFN expert staging are still unsupported.

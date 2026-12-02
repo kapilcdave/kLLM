@@ -97,8 +97,10 @@ and execute Llama-family models without exceeding a configured budget.
    validated on the local 4B Q4_K_M, with a 9B chat smoke test. This includes
    causal convolution, a `32 × 128 × 128` recurrent matrix state per SSM
    layer, gated attention and text RoPE. See [docs/QWEN35.md](docs/QWEN35.md)
-   for equations and the llama.cpp comparison. The remaining 35B-A3B blocker
-   is IQ2_XXS expert weights; GPU hybrid-layer execution also remains open.
+   for equations and the llama.cpp comparison. CPU IQ2_XXS now has the GGML
+   scalar reference and a direct Q8_K dot path, with randomized kernel tests;
+   it still needs validation on the unavailable 35B-A3B file. Routed FFN GPU
+   execution also remains open.
 
 5. **More architectures**: Gemma, Phi-3.
 6. `serve`: an OpenAI-compatible local HTTP endpoint (spec milestone 8).

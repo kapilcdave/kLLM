@@ -3,8 +3,8 @@
 Qwen3.5 dense text inference now runs on the CPU. The 4B Q4_K_M model is
 checked against llama.cpp; the gated DeltaNet recurrence, causal convolution,
 gated softmax attention and text RoPE are implemented. This work follows
-steps 1–3 of the original staged plan. IQ2_XXS for the local 35B-A3B file
-remains separate work.
+steps 1–3 of the original staged plan. CPU IQ2_XXS decoding for the 35B-A3B
+experts is implemented and kernel-tested, but has not been run on that model.
 
 ## Run it
 
@@ -173,8 +173,10 @@ reset. It skips when CUDA or the model is unavailable.
 
 ## Remaining work
 
-The existing routed FFN loader recognizes `qwen35moe`, but GPU routed-FFN
-execution and expert staging are not implemented yet. The local
-`Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf` additionally requires IQ2_XXS weight
-support, so its expert tensors cannot currently load. Dense-model validation
-does not establish correctness for that MoE file.
+The existing routed FFN loader recognizes `qwen35moe`, and CPU IQ2_XXS has a
+GGML-compatible scalar dequantizer plus a direct Q8_K dot path. Its codebook,
+sign packing, sub-block scale and randomized dot products are fixture-tested.
+The `Qwen3.5-35B-A3B-UD-IQ2_XXS.gguf` file is not available on this machine,
+so load, logits, quality and speed on that model remain unverified. GPU
+routed-FFN execution and expert staging are not implemented yet. Dense-model
+validation does not establish correctness for that MoE file.
